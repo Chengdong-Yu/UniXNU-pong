@@ -1,0 +1,194 @@
+diff --git a/bsd/kern/kern_proc.c b/bsd/kern/kern_proc.c
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -4350,6 +4350,55 @@ proc_iterate(
+ out:
+ 	pidlist_free(pl);
+ }
+ 
++#if defined(__arm64__)
++extern void pong_boot_ui_task_sample(task_t, const char *, int) __attribute__((weak_import));
++void pong_boot_ui_process_sample(void);
++
++static const char *const pong_ui_processes[] = {
++	"loginwindow", "WindowServer", "opendirectoryd", "clocksyncd", "Setup Assistant",
++};
++
++static unsigned int
++pong_boot_ui_process_index(proc_t process)
++{
++	const char *name = proc_best_name(process);
++	for (unsigned int index = 0; index < sizeof(pong_ui_processes) / sizeof(pong_ui_processes[0]); ++index) {
++		if (strcmp(name, pong_ui_processes[index]) == 0) {
++			return index;
++		}
++	}
++	return sizeof(pong_ui_processes) / sizeof(pong_ui_processes[0]);
++}
++
++static int
++pong_boot_ui_process_filter(proc_t process, void *context __unused)
++{
++	return pong_boot_ui_process_index(process) < sizeof(pong_ui_processes) / sizeof(pong_ui_processes[0]);
++}
++
++static int
++pong_boot_ui_process_visit(proc_t process, void *context)
++{
++	unsigned int *seen = context;
++	const unsigned int index = pong_boot_ui_process_index(process);
++	if (index < sizeof(pong_ui_processes) / sizeof(pong_ui_processes[0]) && !(*seen & (1u << index))) {
++		*seen |= 1u << index;
++		pong_boot_ui_task_sample(proc_task(process), pong_ui_processes[index], proc_getpid(process));
++	}
++	return PROC_RETURNED;
++}
++
++void
++pong_boot_ui_process_sample(void)
++{
++	if (!&pong_boot_ui_task_sample) return;
++	unsigned int seen = 0;
++	proc_iterate(PROC_ALLPROCLIST | PROC_NOWAITTRANS, pong_boot_ui_process_visit, &seen,
++	    pong_boot_ui_process_filter, NULL);
++	printf("Pong UI process sample PASS: visible=%#x\n", seen);
++}
++#endif
++
+ void
+ proc_rebootscan(
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -36,6 +36,7 @@
+ 
+ #include <kern/clock.h>
+ #include <kern/misc_protos.h>
++#include <kern/task.h>
+ #include <kern/thread.h>
+ #include <kern/thread_call.h>
+ #include <kern/timer_queue.h>
+@@ -542,8 +543,80 @@ pong_recovery_save_console(unsigned int capacity)
+ }
+ 
+ static thread_call_data_t pong_console_call;
++static thread_call_data_t pong_ui_sample_call;
+ static const unsigned int pong_console_intervals[] = {2, 10, 20, 30, 30, 60, 60};
+ static unsigned int pong_console_sample;
+ static bool pong_console_saved;
+ 
++extern void pong_boot_ui_process_sample(void) __attribute__((weak_import));
++extern void pong_macos_gop_boot_sample(void) __attribute__((weak_import));
++extern void pong_macos_metal_boot_sample(void) __attribute__((weak_import));
++extern volatile uint32_t armcpu_smp_requested, armcpu_registered, armcpu_smp_step[8], armcpu_core_timer[8], armcpu_core_sgi[8];
++extern volatile int32_t armcpu_smp_psci_rc[8];
++void pong_boot_ui_task_sample(task_t, const char *, int);
++
++static void
++pong_cpu_boot_sample(void)
++{
++	uint32_t initialized = armcpu_registered ? 1 : 0, timers = 0, ipis = 0;
++	for (unsigned int index = 0; index != 8; ++index) {
++		if (armcpu_smp_step[index] == 7) initialized |= 1U << index;
++		if (armcpu_core_timer[index]) timers |= 1U << index;
++		if (armcpu_core_sgi[index]) ipis |= 1U << index;
++	}
++	const uint32_t available = __atomic_load_n(&processor_avail_count_user, __ATOMIC_RELAXED);
++	printf("Pong SMP: requested=%u available=%u initialized=%#x timer=%#x ipi=%#x psci=%d,%d,%d,%d,%d,%d,%d\n",
++	    armcpu_smp_requested, available, initialized, timers, ipis, armcpu_smp_psci_rc[1], armcpu_smp_psci_rc[2],
++	    armcpu_smp_psci_rc[3], armcpu_smp_psci_rc[4], armcpu_smp_psci_rc[5], armcpu_smp_psci_rc[6], armcpu_smp_psci_rc[7]);
++	static bool passed;
++	if (!passed && available == 8 && initialized == 0xff && ipis == 0xff) {
++		passed = true;
++		pong_boot_checkpoint("Pong SMP PASS: eight available CPUs received IPIs");
++	}
++}
++
++void
++pong_boot_ui_task_sample(task_t task, const char *name, int pid)
++{
++	if (!task || !task_lock_try(task)) {
++		printf("Pong UI %s[%d]: task unavailable or busy\n", name, pid);
++		return;
++	}
++	const unsigned int total = task->thread_count;
++	unsigned int examined = 0, waiting = 0, runnable = 0, busy = 0;
++	unsigned int first_state = 0, first_hint = 0;
++	thread_t thread;
++	queue_iterate(&task->threads, thread, thread_t, task_threads) {
++		if (examined == 32) break;
++		++examined;
++		const bool interrupts = ml_set_interrupts_enabled(false);
++		if (simple_lock_try(&thread->sched_lock, &thread_lck_grp)) {
++			const unsigned int state = thread->state;
++			waiting += (state & TH_WAIT) != 0;
++			runnable += (state & TH_RUN) != 0;
++			if (examined == 1) {
++				first_state = state;
++				first_hint = thread_get_block_hint(thread);
++			}
++			thread_unlock(thread);
++		} else {
++			++busy;
++		}
++		ml_set_interrupts_enabled(interrupts);
++	}
++	task_unlock(task);
++	printf("Pong UI %s[%d]: threads=%u checked=%u runnable=%u waiting=%u busy=%u first=%#x/%#x\n",
++	    name, pid, total, examined, runnable, waiting, busy, first_state, first_hint);
++}
++
++static void
++pong_console_sample_ui(thread_call_param_t context __unused, thread_call_param_t value __unused)
++{
++	pong_cpu_boot_sample();
++	if (&pong_macos_gop_boot_sample) pong_macos_gop_boot_sample();
++	if (&pong_macos_metal_boot_sample) pong_macos_metal_boot_sample();
++	pong_boot_ui_process_sample();
++	(void)pong_recovery_save_console(128 * 1024);
++}
++
+ static void
+@@ -573,7 +619,10 @@ pong_console_sample_boot(thread_call_param_t context, thread_call_param_t value
+ 	} else {
+ 		printf("Pong PID 1 sample %u: scheduler lock busy\n", pong_console_sample + 1);
+ 	}
+-	if (pong_recovery_save_console(64 * 1024) && !pong_console_saved) {
++	if (&pong_boot_ui_process_sample) {
++		thread_call_enter(&pong_ui_sample_call);
++	}
++	if (pong_recovery_save_console(128 * 1024) && !pong_console_saved) {
+ 		pong_console_saved = true;
+ 		pong_boot_checkpoint("boot console PASS: snapshot saved");
+ 	}
+@@ -599,5 +648,9 @@ pong_boot_pid1_snapshot_start(void)
+ 	thread_t init_thread = current_thread();
+ 	thread_reference(init_thread);
++	if (&pong_boot_ui_process_sample) {
++		thread_call_setup_with_options(&pong_ui_sample_call, pong_console_sample_ui, NULL,
++		    THREAD_CALL_PRIORITY_LOW, THREAD_CALL_OPTIONS_ONCE);
++	}
+ 	thread_call_setup_with_options(&pong_console_call, pong_console_sample_boot, init_thread,
+ 	    THREAD_CALL_PRIORITY_LOW, THREAD_CALL_OPTIONS_ONCE);
+ 	pong_console_schedule();
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -166,6 +166,17 @@ panic_kernel(int howto, char *message)
+ {
+ 	uint64_t opts = DEBUGGER_OPTION_USERSPACE_INITIATED_PANIC;
+ 
++#if defined(__arm64__)
++	extern void pong_boot_checkpoint(const char *) __attribute__((weak_import));
++	if (&pong_boot_checkpoint) {
++		char process_name[32];
++		char panic_origin[80];
++		proc_selfname(process_name, sizeof(process_name));
++		snprintf(panic_origin, sizeof(panic_origin), "userspace panic origin: %.31s[%d]", process_name, proc_selfpid());
++		pong_boot_checkpoint(panic_origin);
++	}
++#endif
++
+ 	if ((howto & RB_PANIC_ZPRINT) == RB_PANIC_ZPRINT) {
+ 		zprint_panic_info();
+ 	}

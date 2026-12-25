@@ -1,0 +1,18 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -2797,6 +2797,13 @@
+-		if (exec_log) {
++		if (exec_log || strcmp(p->p_comm, "loginwindow") == 0 ||
++		    strcmp(p->p_comm, "SecurityAgent") == 0 || strcmp(p->p_comm, "Dock") == 0 ||
++		    strcmp(p->p_comm, "Finder") == 0 || strcmp(p->p_comm, "ControlCenter") == 0) {
+ 			printf("exec: pid %d %s\n", proc_getpid(p), p->p_comm);
+ 		}
++		static unsigned webkit_gpu_launches;
++		if (strcmp(p->p_name, "com.apple.WebKit.GPU") == 0 &&
++		    __atomic_fetch_add(&webkit_gpu_launches, 1, __ATOMIC_RELAXED) < 16) {
++			printf("Pong WebKit GPU: pid=%d exec\n", proc_getpid(p));
++		}
+ 	}
+ 
+ #if CONFIG_DTRACE

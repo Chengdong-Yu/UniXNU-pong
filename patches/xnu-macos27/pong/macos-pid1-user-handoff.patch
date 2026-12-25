@@ -1,0 +1,167 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9674,7 +9674,13 @@ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char *path,
+ 	 */
+ 	set_security_token(p, proc_ucred_unsafe(p));
+ 
+-	return execve(p, &init_exec_args, retval);
++	error = execve(p, &init_exec_args, retval);
++#if defined(ARM64_BOARD_CONFIG_PONG) && !CONFIG_SPTM
++	char status[160];
++	snprintf(status, sizeof(status), "pid1: execve %.100s errno=%d", path, error);
++	pong_boot_checkpoint(status);
++#endif
++	return error;
+ }
+ 
+ static const char * init_programs[] = {
+diff --git a/bsd/kern/kern_sig.c b/bsd/kern/kern_sig.c
+--- a/bsd/kern/kern_sig.c
++++ b/bsd/kern/kern_sig.c
+@@ -3467,6 +3467,10 @@ bsd_ast(thread_t thread)
+ 	if (!bsd_init_done) {
+ 		bsd_init_done = 1;
+ 		bsdinit_task();
++		extern void pong_boot_checkpoint(const char *) __attribute__((weak_import));
++		extern void pong_boot_pid1_snapshot_start(void) __attribute__((weak_import));
++		if (&pong_boot_checkpoint) pong_boot_checkpoint("pid1: bsd_ast returned");
++		if (&pong_boot_pid1_snapshot_start) pong_boot_pid1_snapshot_start();
+ 	}
+ }
+ 
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -38,6 +38,7 @@
+ #include <arm64/machine_machdep.h>
+ #include <kern/cpc.h>
+ #include <arm64/instructions.h>
++#include <arm64/pong_boot_log.h>
+ 
+ #include <kern/debug.h>
+ #include <kern/exc_guard.h>
+@@ -817,6 +818,21 @@ sleh_synchronous(arm_context_t *context, uint64_t esr, vm_offset_t far, __unused b
+ 		return;
+ 	}
+ #endif
+ 	bool is_user = PSR64_IS_USER(get_saved_state_cpsr(state));
++#if defined(ARM64_BOARD_CONFIG_PONG) && !CONFIG_SPTM
++	static bool recorded_svc;
++	static bool recorded_trap;
++	const bool svc = class == ESR_EC_SVC_64;
++	bool *recorded = svc ? &recorded_svc : &recorded_trap;
++	if (is_user && !__atomic_load_n(recorded, __ATOMIC_RELAXED) &&
++	    task_pid(get_threadtask(thread)) == 1 &&
++	    !__atomic_exchange_n(recorded, true, __ATOMIC_RELAXED)) {
++		char status[96];
++		snprintf(status, sizeof(status), "pid1: first EL0 %s pc=%#llx esr=%#llx",
++		    svc ? "SVC" : "trap", (unsigned long long)get_saved_state_pc(state),
++		    (unsigned long long)esr);
++		pong_boot_checkpoint(status);
++	}
++#endif
+ 	if (!is_user && (class == ESR_EC_MSR_TRAP || class == ESR_EC_UNCATEGORIZED) &&
+ 	    sheng_pmu_fixup && sheng_pmu_fixup(state)) {
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -35,7 +35,9 @@
+ #include <mach_kdp.h>
+ 
++#include <kern/clock.h>
+ #include <kern/misc_protos.h>
+ #include <kern/thread.h>
++#include <kern/thread_call.h>
+ #include <kern/timer_queue.h>
+ #include <kern/processor.h>
+ #include <kern/startup.h>
+@@ -516,23 +518,68 @@ pong_boot_panic_recorded(void)
+ 	return __atomic_load_n(&pong_log_panic_written, __ATOMIC_ACQUIRE) != 0;
+ }
+ 
+-static void
+-pong_recovery_save_console(void)
++static bool pong_console_busy;
++
++static bool
++pong_recovery_save_console(unsigned int capacity)
+ {
+ 	const uintptr_t base = pong_console_base;
+-	if (!base || &pong_mac_usb_snapshot == NULL) {
+-		return;
++	if (!base || &pong_mac_usb_snapshot == NULL ||
++	    __atomic_exchange_n(&pong_console_busy, true, __ATOMIC_ACQUIRE)) {
++		return false;
+ 	}
+-	const unsigned int count = pong_mac_usb_snapshot((volatile char *)(base + 12), 256 * 1024);
+-	if (count == 0) {
+-		return;
++	const unsigned int count = pong_mac_usb_snapshot((volatile char *)(base + 12), capacity);
++	if (count != 0) {
++		CleanPoC_DcacheRegion(base + 12, count);
++		volatile uint32_t *header = (volatile uint32_t *)base;
++		header[1] = count;
++		header[2] = count;
++		header[0] = 0x43474244;
++		CleanPoC_DcacheRegion(base, 12);
+ 	}
+-	CleanPoC_DcacheRegion(base + 12, count);
+-	volatile uint32_t *header = (volatile uint32_t *)base;
+-	header[1] = count;
+-	header[2] = count;
+-	header[0] = 0x43474244;
+-	CleanPoC_DcacheRegion(base, 12);
++	__atomic_store_n(&pong_console_busy, false, __ATOMIC_RELEASE);
++	return count != 0;
++}
++
++static thread_call_data_t pong_console_call;
++static const unsigned int pong_console_intervals[] = {2, 10, 20, 30, 30};
++static unsigned int pong_console_sample;
++static bool pong_console_saved;
++
++static void
++pong_console_schedule(void)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(pong_console_intervals[pong_console_sample], NSEC_PER_SEC, &deadline);
++	thread_call_enter_delayed(&pong_console_call, deadline);
++}
++
++static void
++pong_console_sample_boot(thread_call_param_t context __unused, thread_call_param_t value __unused)
++{
++	if (pong_recovery_save_console(64 * 1024) && !pong_console_saved) {
++		pong_console_saved = true;
++		pong_boot_checkpoint("boot console PASS: snapshot saved");
++	}
++	if (++pong_console_sample < sizeof(pong_console_intervals) / sizeof(pong_console_intervals[0])) {
++		pong_console_schedule();
++	} else if (!pong_console_saved) {
++		pong_boot_checkpoint("boot console FAIL: no snapshot saved");
++	}
++}
++
++void pong_boot_pid1_snapshot_start(void);
++
++void
++pong_boot_pid1_snapshot_start(void)
++{
++	if (!pong_console_base || &pong_mac_usb_snapshot == NULL) {
++		pong_boot_checkpoint("boot console SKIP: no reserved ring");
++		return;
++	}
++	thread_call_setup_with_options(&pong_console_call, pong_console_sample_boot, NULL,
++	    THREAD_CALL_PRIORITY_LOW, THREAD_CALL_OPTIONS_ONCE);
++	pong_console_schedule();
+ }
+ 
+ void
+@@ -545,5 +592,5 @@ pong_panic_recover(void)
+ 	}
+ 
+-	pong_recovery_save_console();
++	(void)pong_recovery_save_console(256 * 1024);
+ 	uint8_t before, after;
+ 	if (!pong_recovery_read_cell(&before)) {

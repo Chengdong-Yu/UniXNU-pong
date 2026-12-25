@@ -1,0 +1,14 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1350,6 +1350,10 @@ bsd_autoconf(void)
+ 		pong_boot_checkpoint(result == KERN_SUCCESS ? "IOKitBSDInit ready" : "IOKitBSDInit failed");
+ 	}
+ #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++	extern void pong_watchdog_start_optional(void) __attribute__((weak_import));
++	if (result == KERN_SUCCESS && &pong_watchdog_start_optional) {
++		pong_watchdog_start_optional();
++	}
+ 	extern void pong_mac_usb_start(void) __attribute__((weak_import));
+ 	if (result == KERN_SUCCESS && &pong_mac_usb_start) {
+ 		if (&pong_boot_checkpoint) {

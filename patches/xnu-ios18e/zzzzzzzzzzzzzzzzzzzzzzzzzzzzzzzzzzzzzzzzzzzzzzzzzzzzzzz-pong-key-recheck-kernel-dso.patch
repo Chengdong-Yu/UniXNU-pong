@@ -1,0 +1,63 @@
+--- a/bsd/dev/pong_buttons.c
++++ b/bsd/dev/pong_buttons.c
+@@ -206,6 +206,7 @@
+     irq_mode=enable_irqs();
+     printf("Pong keys: real peripheral IRQ mode=%u PDC=%x; bounded2ms read fallback when unavailable\n",irq_mode,pdc?rd(pdc+0x1000):0);
+     unsigned failures=0,irq_burst=0;uint64_t irq_window=mach_absolute_time();
++    uint32_t irq_counted=__atomic_load_n(&irq_events,__ATOMIC_ACQUIRE);
+     for (;;) {
+         /* Capture before ACK/read: an IRQ during either operation must
+          * prevent the following sleep, not become the new baseline. */
+@@ -214,8 +215,11 @@
+         if(irq_mode) {
+             uint64_t elapsed=0;absolutetime_to_nanoseconds(mach_absolute_time()-irq_window,&elapsed);
+             if(elapsed>=NSEC_PER_SEC){irq_burst=0;irq_window=mach_absolute_time();}
+-            if(++irq_burst>128) {disable_irqs();
++            /* Count actual IRQ arrivals, not safety-poll iterations. */
++            const uint32_t arrivals=seen-irq_counted;irq_counted=seen;
++            if(arrivals>128 || irq_burst>128-arrivals) {disable_irqs();
+                 printf("Pong keys: shared interrupt remained pending; use bounded read fallback\n");}
++            else irq_burst+=arrivals;
+         }
+         if(irq_mode) {
+             acknowledge_key_irq(&pon,0xc0);acknowledge_key_irq(&pin,1);
+@@ -238,9 +242,9 @@
+         /* PMIC hardware owns debounce. As Sheng does, report each real
+          * sampled transition without a second software confirmation. */
+         if(irq_mode) {
+-            /* A bounded recheck covers debounce and a missed edge; it is
+-             * also the authority for releasing a coalesced userland press. */
+-            assert_wait_timeout((event_t)&irq_events,THREAD_UNINT,64,NSEC_PER_MSEC);
++            /* Keep IRQ wake as primary. A missed/coalesced edge must not
++             * hide an entire ordinary short press between64ms samples. */
++            assert_wait_timeout((event_t)&irq_events,THREAD_UNINT,8,NSEC_PER_MSEC);
+             if(rd(pdc+0x1000)>=0x30200)wr(pdc+0x114,rd(pdc+0x114)|8u);
+             else wr(pdc+0x10,rd(pdc+0x10)|2u);
+             if(seen!=__atomic_load_n(&irq_events,__ATOMIC_ACQUIRE))clear_wait(current_thread(),THREAD_AWAKENED);
+--- a/libkern/c++/OSKext.cpp
++++ b/libkern/c++/OSKext.cpp
+@@ -15796,6 +15796,14 @@
+ 	addr = (uintptr_t)VM_KERNEL_STRIP_PTR(addr);
+ #endif /*  __has_feature(ptrauth_calls) */
+ 
++	/* Known source-kernel text/constant ranges already have an exact DSO.
++	 * Resolving native kernel logging through the shared VM allocation-site
++	 * lock needlessly couples logging to descriptor/allocation accounting.
++	 * Retained kext ranges still use their original account lookup. */
++	if (kernel_text_contains(addr)) {
++		return (void *)&_mh_execute_header;
++	}
++
+ 	if (sKextAccountsCount) {
+ 		lck_ticket_lock(sKextAccountsLock, sKextAccountsLockGrp);
+ 		// bsearch sKextAccounts list
+@@ -15818,9 +15826,6 @@
+ 		}
+ 		lck_ticket_unlock(sKextAccountsLock);
+ 	}
+-	if (kernel_text_contains(addr)) {
+-		return (void *)&_mh_execute_header;
+-	}
+ 	if (gLoadedKextSummaries) {
+ 		IOLockLock(sKextSummariesLock);
+ 		for (i = 0; i < gLoadedKextSummaries->numSummaries; i++) {

@@ -1,0 +1,66 @@
+--- a/bsd/dev/pong_buttons.c
++++ b/bsd/dev/pong_buttons.c
+@@ -205,13 +205,13 @@
+         v7?7:5,channels,pon.channel,pin.channel,keys[0].usable,keys[1].usable,keys[2].usable);
+     irq_mode=enable_irqs();
+     printf("Pong keys: real peripheral IRQ mode=%u PDC=%x; bounded2ms read fallback when unavailable\n",irq_mode,pdc?rd(pdc+0x1000):0);
+-    unsigned failures=0,irq_burst=0;uint64_t irq_window=mach_absolute_time();
++    unsigned readFailures[2]={0,0},irq_burst=0;uint64_t irq_window=mach_absolute_time();
+     uint32_t irq_counted=__atomic_load_n(&irq_events,__ATOMIC_ACQUIRE);
+     for (;;) {
+         /* Capture before ACK/read: an IRQ during either operation must
+          * prevent the following sleep, not become the new baseline. */
+         uint32_t seen=__atomic_load_n(&irq_events,__ATOMIC_ACQUIRE);
+-        bool good=true;
++        bool ponGood=false,pinGood=false;
+         if(irq_mode) {
+             uint64_t elapsed=0;absolutetime_to_nanoseconds(mach_absolute_time()-irq_window,&elapsed);
+             if(elapsed>=NSEC_PER_SEC){irq_burst=0;irq_window=mach_absolute_time();}
+@@ -226,28 +226,28 @@
+         }
+         if (keys[0].usable) {
+             if (read_registers(&pon,0x10,&state,1)) {
+-                look(&keys[0],(state&0x80)!=0);look(&keys[2],(state&0x40)!=0);
+-            } else good=false;
++                ponGood=true;look(&keys[0],(state&0x80)!=0);look(&keys[2],(state&0x40)!=0);
++            }
+         }
+         if (keys[1].usable) {
+-            if (read_registers(&pin,0x10,&state,1)) look(&keys[1],(state&1)==0);
+-            else good=false;
+-        }
+-        failures=good?0:failures+1;
+-        if (failures>=8) {
+-            if(failures==8) {
+-                /* Revoke the old held report on lost SPMI observation,
+-                 * then require a real release before accepting another
+-                 * press. Never terminate the physical-key owner because
+-                 * a transient arbiter read failed. */
+-                disable_irqs();
+-                for(unsigned i=0;i<3;i++) {
+-                    if(keys[i].down)pong_touch_post(PONG_BUTTON_UP,keys[i].code,0,0);
+-                    keys[i].down=false;keys[i].live=false;
+-                }
+-                printf("Pong keys: SPMI observation lost; cancel held reports, retry bounded physical reads\n");
++            if (read_registers(&pin,0x10,&state,1)) {pinGood=true;look(&keys[1],(state&1)==0);}
++        }
++        const bool observed[2]={ponGood,pinGood};
++        const bool required[2]={keys[0].usable,keys[1].usable};
++        for(unsigned peripheral=0;peripheral<2;peripheral++) {
++            if(!required[peripheral] || observed[peripheral])readFailures[peripheral]=0;
++            else if(readFailures[peripheral]!=~0u)++readFailures[peripheral];
++            if(readFailures[peripheral]!=8)continue;
++            /* A GPIO6 read loss must not cancel valid PON Power/Resin
++             * reports. Each physical peripheral owns its own validity. */
++            disable_irqs();
++            for(unsigned i=0;i<3;i++)if((peripheral==0 && i!=1) || (peripheral==1 && i==1)) {
++                if(keys[i].down)pong_touch_post(PONG_BUTTON_UP,keys[i].code,0,0);
++                keys[i].down=false;keys[i].live=false;
+             }
+-            if(failures==~0u)failures=9;
++            printf("Pong keys: peripheral%u observation lost; cancel only its held reports, retain physical recovery\n",peripheral);
++        }
++        if(!ponGood && !pinGood) {
+             uint64_t retry;clock_interval_to_deadline(20,NSEC_PER_MSEC,&retry);
+             assert_wait_deadline((event_t)keys,THREAD_UNINT,retry);thread_block(THREAD_CONTINUE_NULL);
+             continue;

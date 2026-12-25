@@ -1,0 +1,57 @@
+diff --git a/iokit/Kernel/IOServicePM.cpp b/iokit/Kernel/IOServicePM.cpp
+--- a/iokit/Kernel/IOServicePM.cpp
++++ b/iokit/Kernel/IOServicePM.cpp
+@@ -7919,8 +7919,30 @@ IOService::releasePMRequest( IOPMRequest * request )
+ }
+ 
++static void
++pongPMTrace(const char *phase, IOService *service, const IOPMRequest *request, unsigned state, unsigned reason)
++{
++	static unsigned remaining = 64;
++	static int enabled = -1;
++	int trace = __atomic_load_n(&enabled, __ATOMIC_RELAXED);
++	if (trace < 0) {
++		unsigned bootArg = 0;
++		trace = PE_parse_boot_argn("pong_usb_host", &bootArg, sizeof(bootArg)) && bootArg == 1;
++		__atomic_store_n(&enabled, trace, __ATOMIC_RELAXED);
++	}
++	if (!trace) return;
++	const char *name = service->getName();
++	if (strcmp(name, "IOPMrootDomain") && strcmp(name, "IORootParent") &&
++	    strcmp(name, "usb-host0") && strcmp(name, "PongUsbXhci")) return;
++	unsigned left = __atomic_load_n(&remaining, __ATOMIC_RELAXED);
++	if (!left || !__atomic_compare_exchange_n(&remaining, &left, left - 1, false,
++	    __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
++	IOLog("Pong PM: %s %s request=%#x state=%u reason=%u\n",
++	    phase, name, request->getType(), state, reason);
++}
++
+ //*********************************************************************************
+ // [private static] submitPMRequest
+ //*********************************************************************************
+ 
+ void
+ IOService::submitPMRequest( IOPMRequest * request )
+@@ -7973,5 +7995,7 @@ IOService::actionPMRequestQueue(
+ 	IOPMRequestQueue *  queue )
+ {
+ 	bool more;
++	pongPMTrace("dequeue", this, request, initialized ? fMachineState : 0,
++	    initialized ? fWaitReason : 0);
+ 
+ 	if (initialized) {
+@@ -8111,6 +8135,7 @@ IOService::isPMBlocked( IOPMRequest * request, int count )
+ 	fWaitReason = reason;
+ 
+ 	if (reason) {
++		if (!count) pongPMTrace("waiting", this, request, fMachineState, reason);
+ 		if (count) {
+ 			PM_LOG1("[B %02x] %p [%p %s] state %d, reason %d\n",
+ 			    request->getType(), OBFUSCATE(request),
+@@ -8144,5 +8169,6 @@ IOService::actionPMWorkQueueInvoke( IOPMRequest * request, IOPMWorkQueue * queue )
+ 		switch (fMachineState) {
+ 		case kIOPM_Finished:
++			pongPMTrace("execute", this, request, fCurrentPowerState, fDesiredPowerState);
+ 			start_watchdog_timer();
+ 
+ 			executePMRequest( request );

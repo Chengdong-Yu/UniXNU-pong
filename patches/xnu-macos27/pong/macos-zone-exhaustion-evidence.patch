@@ -1,0 +1,26 @@
+diff --git a/osfmk/kern/zalloc.c b/osfmk/kern/zalloc.c
+--- a/osfmk/kern/zalloc.c
++++ b/osfmk/kern/zalloc.c
+@@ -4532,6 +4532,22 @@
+ 	if (kr != KERN_SUCCESS) {
+ 		uint64_t zone_size = 0;
+ 		zone_t zone_largest = zone_find_largest(&zone_size);
++#if CONFIG_ZLEAKS && defined(ARM64_BOARD_CONFIG_PONG)
++		btlog_t log = zone_largest->z_btlog;
++		if (log && btlog_get_type(log) == BTLOG_HASH) {
++			vm_address_t trace[BTLOG_MAX_DEPTH];
++			uint32_t length = 0;
++			uint32_t samples = btlog_guess_top(log, trace, &length);
++			if (samples && length <= BTLOG_MAX_DEPTH) {
++				printf("Pong zone exhaustion: %s%s sampled=%u pcs=%u\n",
++				    zone_heap_name(zone_largest), zone_name(zone_largest), samples, length);
++				for (uint32_t index = 0; index < length; ++index) {
++					printf("Pong zone exhaustion pc[%u]=%#llx\n", index,
++					    (unsigned long long)VM_KERNEL_UNSLIDE(trace[index]));
++				}
++			}
++		}
++#endif
+ 		panic("zalloc[%d]: zone map exhausted while allocating from zone [%s%s], "
+ 		    "likely due to memory leak in zone [%s%s] "
+ 		    "(%u%c, %d elements allocated)",

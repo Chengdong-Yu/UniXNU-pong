@@ -1,0 +1,81 @@
+diff --git a/scripts/unixnu/bootimg.py b/scripts/unixnu/bootimg.py
+index 558ca5e2..4f4e9e14 100644
+--- a/scripts/unixnu/bootimg.py
++++ b/scripts/unixnu/bootimg.py
+@@ -140,7 +140,10 @@ def build(ctx, uefi, fd, dtb, ramdisk=None, output=None):
+         limit = ctx.board.get('bootimg', {}).get('max_image_bytes')
+         if limit is not None and (not isinstance(limit, int) or limit <= 0 or candidate.stat().st_size > limit):
+             raise Error(f'boot image is {candidate.stat().st_size} bytes, exceeding the qualified limit {limit}')
+-        report = verify(candidate, combined, tree, ramdisk_path, image, compression)
++        check_contents = not getattr(ctx.args, 'skip_image_verification', False)
++        report = verify(candidate, combined, tree, ramdisk_path, image, compression,
++                        check_contents=check_contents)
++        report['image_verification'] = 'contents and hashes' if check_contents else 'header and bounds'
+         report.update(ramdisk_encoding=encoding, ramdisk_decoded_bytes=decoded_size)
+         # Publish only the fully verified image; a failed repack leaves the previous image intact.
+         with tempfile.NamedTemporaryFile(prefix='.boot-', dir=out.parent, delete=False) as handle:
+@@ -150,18 +153,22 @@ def build(ctx, uefi, fd, dtb, ramdisk=None, output=None):
+             pending.replace(out)
+         finally:
+             pending.unlink(missing_ok=True)
+-    report.update(image_sha256=sha256_file(out), image_bytes=out.stat().st_size, fd_sha256=sha256_file(fd),
+-                  dtb_sha256=hashlib.sha256(tree).hexdigest(), shim_bytes=len(shim), hardware_tested=False,
+-                  compatibility=compatibility, selected_fd_sha256=hashlib.sha256(firmware).hexdigest())
++    report.update(image_bytes=out.stat().st_size, shim_bytes=len(shim), hardware_tested=False,
++                  compatibility=compatibility)
++    if check_contents:
++        report.update(image_sha256=sha256_file(out), fd_sha256=sha256_file(fd),
++                      dtb_sha256=hashlib.sha256(tree).hexdigest(),
++                      selected_fd_sha256=hashlib.sha256(firmware).hexdigest())
+     (out.parent / 'boot.json').write_text(json.dumps(report, indent=2) + '\n')
+     log(f'bootimg: {out} ({out.stat().st_size} bytes)')
+     return out
+ 
+ 
+-def verify(path, combined, tree, ramdisk_path, image, compression='gzip'):
++def verify(path, combined, tree, ramdisk_path, image, compression='gzip', *, check_contents=True):
+     """Unpack the image and compare every part with its input."""
+-    data = Path(path).read_bytes()
+-    if data[:8] != b'ANDROID!':
++    with Path(path).open('rb') as stream:
++        data = stream.read() if check_contents else stream.read(4096)
++    if len(data) < 44 or data[:8] != b'ANDROID!':
+         raise Error('boot image magic missing')
+     # header_version sits at offset 40 in both the v0 and the v3/v4 layouts.
+     version = struct.unpack_from('<I', data, 40)[0]
+@@ -188,6 +195,14 @@ def verify(path, combined, tree, ramdisk_path, image, compression='gzip'):
+             raise Error('boot image OS metadata differs from the qualified template')
+         start = page
+         ramdisk_start = page * (1 + -(-kernel_size // page))
++    report = {'ramdisk_bytes': ramdisk_size, 'header_version': version, 'kernel_address': hex(kernel_address),
++              'tags_address': hex(tags)}
++    if not check_contents:
++        extent = Path(path).stat().st_size
++        if not kernel_size or start + kernel_size > extent or ramdisk_start + ramdisk_size > extent or \
++                ramdisk_size != Path(ramdisk_path).stat().st_size:
++            raise Error('boot image components are outside their declared bounds')
++        return report
+     kernel = data[start:start + kernel_size]
+     if compression == 'gzip':
+         unpacker = zlib.decompressobj(16 + zlib.MAX_WBITS)
+@@ -197,5 +212,5 @@ def verify(path, combined, tree, ramdisk_path, image, compression='gzip'):
+         raise Error('firmware and appended device tree do not round-trip')
+     if data[ramdisk_start:ramdisk_start + ramdisk_size] != Path(ramdisk_path).read_bytes():
+         raise Error('ramdisk bytes differ')
+-    return {'kernel_sha256': hashlib.sha256(kernel).hexdigest(), 'ramdisk_bytes': ramdisk_size,
+-            'header_version': version, 'kernel_address': hex(kernel_address), 'tags_address': hex(tags)}
++    report['kernel_sha256'] = hashlib.sha256(kernel).hexdigest()
++    return report
+diff --git a/scripts/unixnu/cli.py b/scripts/unixnu/cli.py
+index 2dec2999..162eccbd 100644
+--- a/scripts/unixnu/cli.py
++++ b/scripts/unixnu/cli.py
+@@ -70,6 +70,8 @@ def parser():
+     i.add_argument('--fd', metavar='FILE', help='firmware volume with UniXNU, DarwinBoot and payload filesystem support (default: build firmware output under --uefi)')
+     i.add_argument('--dtb', metavar='FILE', help='compiled device tree; or UNIXNU_DTB')
+     i.add_argument('--ramdisk', metavar='FILE', help='ramdisk image, or none (default: the payload step output when present, else empty)')
++    i.add_argument('--skip-image-verification', action='store_true',
++                   help='check Android header and bounds without comparing contents or hashing images')
+     i.add_argument('-o', '--output', metavar='FILE', help='output (default: out/<device>/boot/boot.img)')
+     v = sub.add_parser('vendor_boot', parents=[c], help='replace the vendor ramdisk of a stock vendor_boot image')
+     v.add_argument('--stock', metavar='FILE', help='stock vendor_boot image to rebuild from')

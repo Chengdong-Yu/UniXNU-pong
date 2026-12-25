@@ -1,0 +1,262 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index bda393d..697f73e 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -1915,6 +1915,14 @@ exec_mach_imgact(struct image_params *imgp)
+ 			goto badtoolate;
+ 		}
+ 	} else {
++#if defined(PONG) && (DEVELOPMENT || DEBUG) && !SECURE_KERNEL
++		if (proc_getpid(p) == 1 && load_result.unixproc) {
++			user_addr_t init_sp = thread_adjuserstack(thread, 0);
++			if (init_sp & 0xfULL) {
++				thread_setuserstack(thread, init_sp & ~(user_addr_t)0xfULL);
++			}
++		}
++#endif
+ 		/*
+ 		 * No dyld or rosetta loaded, set the TF_DYLD_ALL_IMAGE_FINAL bit on task.
+ 		 */
+@@ -7509,6 +7517,177 @@ done:
+ }
+ #endif
+ 
++#if defined(PONG) && defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS && \
++    defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
++/* The native read-only SystemOS root union owns /System and /usr. Original
++ * OS aliases also require the canonical Cryptex path. Like UniXNU's native
++ * cryptex view, show only owned Data mount-point directories over the empty
++ * native Preboot directory, then bind the real SystemOS directories there.
++ * No original file, cache, preference or metadata is rewritten. */
++extern volatile int native_bindfs_boot_mount;
++volatile int pong_native_cryptex_stage = 0;
++volatile int pong_native_cryptex_status = -1;
++
++static int
++pong_cryptex_directory(proc_t p, user_addr_t scratch, const char *path, mount_t data_mount)
++{
++	vnode_t vp = NULLVP;
++	vfs_context_t ctx = vfs_context_current();
++	int error = vnode_lookup(path, NOFOLLOW, &vp, ctx);
++	if (error == ENOENT) {
++		struct mkdir_args request = {.path = scratch + 0xc00, .mode = 0755};
++		int32_t result = 0;
++		if ((error = copyout(path, request.path, strlen(path) + 1)) == 0) {
++			error = mkdir(p, &request, &result);
++		}
++		if (error && error != EEXIST) return error;
++		error = vnode_lookup(path, NOFOLLOW, &vp, ctx);
++	}
++	if (error) return error;
++	struct vnode_attr attr;
++	VATTR_INIT(&attr);
++	VATTR_WANTED(&attr, va_uid);
++	VATTR_WANTED(&attr, va_gid);
++	VATTR_WANTED(&attr, va_mode);
++	if (vnode_vtype(vp) != VDIR || vnode_mount(vp) != data_mount) error = EAUTH;
++	if (!error) error = vnode_getattr(vp, &attr, ctx);
++	if (!error && (!VATTR_IS_SUPPORTED(&attr, va_uid) || !VATTR_IS_SUPPORTED(&attr, va_gid) ||
++	    !VATTR_IS_SUPPORTED(&attr, va_mode) || attr.va_uid || attr.va_gid || (attr.va_mode & 0022))) error = EAUTH;
++	vnode_put(vp);
++	return error;
++}
++
++static void pong_cryptex_unmount(proc_t, user_addr_t, const char *);
++
++static int
++pong_cryptex_bind(proc_t p, user_addr_t scratch, const char *source, const char *target, int flags)
++{
++	struct mount_args request = {.type = scratch + 0xa00, .path = scratch + 0xa20,
++	    .flags = MNT_RDONLY | flags, .data = scratch + 0xb00};
++	int32_t result = 0;
++	int error;
++	if ((error = copyout("bindfs", request.type, 7)) ||
++	    (error = copyout(target, request.path, strlen(target) + 1)) ||
++	    (error = copyout(source, request.data, strlen(source) + 1))) return error;
++	/* No userspace has run yet. This scope permits only this PID1 mount;
++	 * ordinary bindfs callers retain the original entitlement check. */
++	native_bindfs_boot_mount = 1;
++	error = mount(p, &request, &result);
++	native_bindfs_boot_mount = 0;
++	if (error) return error;
++	vnode_t vp = NULLVP;
++	error = vnode_lookup(target, 0, &vp, vfs_context_current());
++	if (!error) {
++		mount_t mp = vnode_mount(vp);
++		if (!mp || !(vfs_flags(mp) & MNT_RDONLY) ||
++		    strcmp(vfs_statfs(mp)->f_fstypename, "bindfs") ||
++		    strcmp(vfs_statfs(mp)->f_mntfromname, source) ||
++		    !!(vfs_flags(mp) & MNT_UNION) != !!(flags & MNT_UNION)) error = EAUTH;
++		vnode_put(vp);
++	}
++	if (error) pong_cryptex_unmount(p, scratch, target);
++	return error;
++}
++
++static void
++pong_cryptex_unmount(proc_t p, user_addr_t scratch, const char *path)
++{
++	struct unmount_args request = {.path = scratch + 0xa20, .flags = 0};
++	int32_t result = 0;
++	int error = copyout(path, request.path, strlen(path) + 1);
++	if (!error) error = unmount(p, &request, &result);
++	if (error) printf("Pong Cryptex: rollback path=%s error=%d\n", path, error);
++}
++
++static void
++pong_native_cryptex_view(proc_t p, user_addr_t scratch)
++{
++	static const char *const directories[] = {
++	    "/private/var/pong", "/private/var/pong/boot-namespace",
++	    "/private/var/pong/boot-namespace/preboot",
++	    "/private/var/pong/boot-namespace/preboot/Cryptexes",
++	    "/private/var/pong/boot-namespace/preboot/Cryptexes/OS",
++	    "/private/var/pong/boot-namespace/preboot/Cryptexes/OS/System",
++	    "/private/var/pong/boot-namespace/preboot/Cryptexes/OS/usr"
++	};
++	static const char *const sources[] = {"/private/var/pong/boot-namespace/preboot", "/System", "/usr"};
++	static const char *const targets[] = {"/private/preboot", "/private/preboot/Cryptexes/OS/System",
++	    "/private/preboot/Cryptexes/OS/usr"};
++	vfs_context_t ctx = vfs_context_current();
++	vnode_t data = NULLVP, vp = NULLVP;
++	mount_t data_mount = NULL;
++	unsigned mounted = 0;
++	int error = EAUTH;
++	if (proc_pid(p) != 1 || native_owner_cache_status || !native_owner_cache_authorized ||
++	    !native_owner_cache_native_union || native_owner_data_status || native_owner_data_stage != 4) goto done;
++	error = vnode_lookup("/private/var", NOFOLLOW, &data, ctx);
++	if (error) goto done;
++	data_mount = vnode_mount(data);
++	if (!data_mount || data_mount == vnode_mount(rootvnode) ||
++	    (vfs_flags(data_mount) & MNT_RDONLY) || strcmp(vfs_statfs(data_mount)->f_fstypename, "apfs")) {
++		error = EAUTH;goto done;
++	}
++	if (!vnode_isvroot(data)) { error = EAUTH; goto done; }
++	{
++		struct vnode_attr root_attr;
++		VATTR_INIT(&root_attr);
++		VATTR_WANTED(&root_attr, va_uid);
++		VATTR_WANTED(&root_attr, va_gid);
++		VATTR_WANTED(&root_attr, va_mode);
++		error = vnode_getattr(data, &root_attr, ctx);
++		if (error) goto done;
++		if (!VATTR_IS_SUPPORTED(&root_attr, va_uid) || !VATTR_IS_SUPPORTED(&root_attr, va_gid) ||
++		    !VATTR_IS_SUPPORTED(&root_attr, va_mode)) { error = EAUTH; goto done; }
++		if (root_attr.va_uid != 0 || root_attr.va_gid != 0 || (root_attr.va_mode & 0022) != 0) {
++			struct vnode_attr fix_attr;
++			VATTR_INIT(&fix_attr);
++			VATTR_SET(&fix_attr, va_uid, 0);
++			VATTR_SET(&fix_attr, va_gid, 0);
++			VATTR_SET(&fix_attr, va_mode, 0755);
++			error = vnode_setattr(data, &fix_attr, ctx);
++			if (error) goto done;
++		}
++	}
++	error = vnode_lookup("/private/preboot", NOFOLLOW, &vp, ctx);
++	if (error) goto done;
++	mount_t preboot_mount = vnode_mount(vp);
++	if (vnode_vtype(vp) != VDIR || !preboot_mount || !(vfs_flags(preboot_mount) & MNT_RDONLY) ||
++	    strcmp(vfs_statfs(preboot_mount)->f_fstypename, "apfs")) error = EAUTH;
++	if (!error) {
++		vnode_t dev = vfs_devvp(preboot_mount);
++		if (!dev || vnode_specrdev(dev) != native_owner_cache_bound_root_device) error = EAUTH;
++		if (dev) vnode_put(dev);
++	}
++	vnode_put(vp);vp = NULLVP;
++	if (error) goto done;
++	for (unsigned i = 1; i < sizeof(sources) / sizeof(sources[0]); ++i) {
++		error = vnode_lookup(sources[i], NOFOLLOW, &vp, ctx);
++		if (error) goto done;
++		if (vnode_vtype(vp) != VDIR || vnode_mount(vp) != vnode_mount(rootvnode) ||
++		    !(vfs_flags(vnode_mount(vp)) & MNT_RDONLY)) error = EAUTH;
++		vnode_put(vp);vp = NULLVP;
++		if (error) goto done;
++	}
++	for (unsigned i = 0; i < sizeof(directories) / sizeof(directories[0]); ++i) {
++		error = pong_cryptex_directory(p, scratch, directories[i], data_mount);
++		if (error) goto done;
++	}
++	pong_native_cryptex_stage = 1;
++	for (unsigned i = 0; i < sizeof(sources) / sizeof(sources[0]); ++i) {
++		error = pong_cryptex_bind(p, scratch, sources[i], targets[i], i ? 0 : MNT_UNION);
++		if (error) goto done;
++		++mounted;pong_native_cryptex_stage = 2 + mounted;
++	}
++	done:
++	if (error) while (mounted) pong_cryptex_unmount(p, scratch, targets[--mounted]);
++	if (vp) vnode_put(vp);
++	if (data) vnode_put(data);
++	pong_native_cryptex_status = error;
++	printf("Pong Cryptex: native read-only view %s error=%d stage=%d\n",
++	    error ? "FAIL" : "PASS", error, pong_native_cryptex_stage);
++}
++#endif
++
+ static int
+ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path, user_addr_t envp)
+ {
+@@ -7679,6 +7858,9 @@ load_init_program(proc_t p)
+ 	    (unsigned long long)native_owner_data_seed_size);
+ #endif
+ 	}
++#if defined(PONG) && defined(XNU_OWNER_UNION_SYSTEMOS) && XNU_OWNER_UNION_SYSTEMOS && defined(XNU_OWNER_DATA_MOUNT) && XNU_OWNER_DATA_MOUNT
++	pong_native_cryptex_view(p, (user_addr_t)scratch_addr);
++#endif
+ #if CONFIG_MEMORYSTATUS
+ 	(void) memorystatus_init_at_boot_snapshot();
+ #endif /* CONFIG_MEMORYSTATUS */
+diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
+index 5a55376..a00c1bd 100644
+--- a/bsd/miscfs/bindfs/bind_vfsops.c
++++ b/bsd/miscfs/bindfs/bind_vfsops.c
+@@ -143,7 +143,7 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
+ 	}
+ 
+ 	/* check entitlement */
+-	if (!native_bindfs_boot_mount && !IOCurrentTaskHasEntitlement(BINDFS_ENTITLEMENT)) {
++	if (!(native_bindfs_boot_mount && proc_selfpid() == 1) && !IOCurrentTaskHasEntitlement(BINDFS_ENTITLEMENT)) {
+ 		return EPERM;
+ 	}
+ 
+@@ -233,9 +233,6 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
+ 	sp->f_flags = flags;
+ 
+ 	xmp->bindm_flags = BINDM_CASEINSENSITIVE; /* default to case insensitive */
+-	if (native_bindfs_boot_mount) {
+-		xmp->bindm_flags |= BINDM_FORCE_ROOT;
+-	}
+ 
+ 	error = bindfs_vfs_getlowerattr(vnode_mount(lowerrootvp), &vfa, ctx);
+ 	if (error == 0) {
+diff --git a/bsd/miscfs/bindfs/bind_vnops.c b/bsd/miscfs/bindfs/bind_vnops.c
+index 0c659c7..8609009 100644
+--- a/bsd/miscfs/bindfs/bind_vnops.c
++++ b/bsd/miscfs/bindfs/bind_vnops.c
+@@ -105,14 +105,6 @@ bindfs_getattr(struct vnop_getattr_args * args)
+ 		vnode_put(lowervp);
+ 
+ 		if (error == 0) {
+-			if (MOUNTTOBINDMOUNT(vnode_mount(args->a_vp))->bindm_flags & BINDM_FORCE_ROOT) {
+-				if (VATTR_IS_ACTIVE(args->a_vap, va_uid)) {
+-					VATTR_RETURN(args->a_vap, va_uid, 0);
+-				}
+-				if (VATTR_IS_ACTIVE(args->a_vap, va_gid)) {
+-					VATTR_RETURN(args->a_vap, va_gid, 0);
+-				}
+-			}
+ 			if (VATTR_IS_ACTIVE(args->a_vap, va_fsid)) {
+ 				/* fix up fsid so it doesn't say the underlying fs*/
+ 				VATTR_RETURN(args->a_vap, va_fsid, vfs_statfs(vnode_mount(args->a_vp))->f_fsid.val[0]);
+diff --git a/bsd/miscfs/bindfs/bindfs.h b/bsd/miscfs/bindfs/bindfs.h
+index 5243b5c..c3bebc8 100644
+--- a/bsd/miscfs/bindfs/bindfs.h
++++ b/bsd/miscfs/bindfs/bindfs.h
+@@ -81,8 +81,6 @@
+ //#define BINDFS_DEBUG 0
+ 
+ #define BINDM_CACHE 0x0001
+-/* Root ownership for explicitly selected boot overlays; mode bits unchanged. */
+-#define BINDM_FORCE_ROOT 0x80000000ULL
+ #define BINDM_CASEINSENSITIVE 0x0000000000000002
+ 
+ typedef int (*vop_t)(void *);

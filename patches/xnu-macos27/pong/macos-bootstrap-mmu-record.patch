@@ -1,0 +1,80 @@
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -734,6 +734,37 @@
+ 	lsr		x5,  x24, #(ARM_TT_L2_SHIFT)
+ 	create_bootstrap_mapping x14, x15, x5, x3, x2, x9, x10, x11, x12, x13
+ 
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	/* Temporarily include the reserved pmsg block in the identity map for
++	 * a store after SCTLR.M. Leave the read/write, execute-never mapping
++	 * outside the final kernel and user page tables. A missing slot only
++	 * skips the record and cannot prevent boot. */
++	mov x28, xzr
++	MOV64 x0, 0x85400000
++	ldr w7, [x0, #12]
++	movz w8, #0x4f50
++	movk w8, #0x474e, lsl #16
++	cmp w7, w8
++	b.ne Lpong_no_boot_record_alias
++	lsr x7, x0, #ARM_TT_L1_SHIFT
++	ldr x7, [x1, x7, lsl #TTE_SHIFT]
++	cbnz x7, Lpong_no_boot_record_alias
++	add x7, x2, PGBYTES
++	add x8, x25, #(BOOTSTRAP_TABLE_BYTES >> 12), lsl #12
++	cmp x7, x8
++	b.hs Lpong_no_boot_record_alias
++	mov x4, x0
++	mov x5, #1
++	create_bootstrap_mapping x0, x4, x5, x1, x2, x6, x10, x11, x12, x13
++	and x7, x0, #(ARM_TT_L2_INDEX_MASK)
++	lsr x7, x7, #ARM_TT_L2_SHIFT
++	ldr x8, [x2, x7, lsl #TTE_SHIFT]
++	orr x8, x8, #ARM_TTE_BLOCK_PNX
++	str x8, [x2, x7, lsl #TTE_SHIFT]
++	mov x28, x0
++Lpong_no_boot_record_alias:
++#endif
++
+ 	b Lbootstrap_tables_ready
+ Lbootstrap_tables_exhausted:
+ 	// MMU is still off. Stop with the offending cursor/end preserved for
+@@ -880,11 +911,21 @@
+ 	MSR_SCTLR_EL1_X0
+ 	isb		sy
+ 
+-#if !VMAPPLE
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	/* On this architectural MSR path x0 still holds exactly the written
++	 * value. There is no pinst result to compare and spin on. */
++	cbnz x21, 1f
++	cbz x28, 1f
++	mov x1, #7
++	str x1, [x28, #24]
++	dc cvac, x28
++	dsb sy
++1:
++#elif !VMAPPLE
+ 	MOV64	x1, SCTLR_EL1_DEFAULT
+ 	cmp		x0, x1
+ 	bne		.
+-#endif /* !VMAPPLE */
++#endif
+ 
+ #if (!CONFIG_KERNEL_INTEGRITY || (CONFIG_KERNEL_INTEGRITY && !defined(KERNEL_INTEGRITY_WT)))
+ 	/* Watchtower
+@@ -944,6 +985,14 @@
+ 	mov	lr, x21
+ #endif
+ 
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	cbz x28, 1f
++	mov x1, #8
++	str x1, [x28, #24]
++	dc cvac, x28
++	dsb sy
++1:
++#endif
+ 	// Return to arm_init()
+ 	ret
+ 

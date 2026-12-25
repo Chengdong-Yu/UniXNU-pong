@@ -1,0 +1,17 @@
+diff --git a/scripts/unixnu/devicetree.py b/scripts/unixnu/devicetree.py
+--- a/scripts/unixnu/devicetree.py
++++ b/scripts/unixnu/devicetree.py
+@@ -344,8 +344,11 @@
+         raise Error('Pass --unique-chip-id HEX for this board')
+     if options.get('owned_memory_size'):
+         size = int(str(options['owned_memory_size']), 0)
+-        if not 0x10000000 <= size <= 0x200000000 or size % 0x200000:
+-            raise Error('Owned memory must be 256 MiB to 8 GiB in 2 MiB steps')
++        max_size = 0x200000000
++        if dram_size == 0x300000000 and options.get('owned_memory_outside_reserved'):
++            max_size = 0x280000000
++        if not 0x10000000 <= size <= max_size or size % 0x200000:
++            raise Error(f'Owned memory must be 256 MiB to {max_size >> 30} GiB in 2 MiB steps')
+         chosen.append(('darwinboot-memory-size', struct.pack('<Q', size)))
+     # A table DarwinBoot fills with the ranges of the window the kernel must not use (gaps between DRAM banks, memory the firmware
+     # keeps). With it the window may span more than one run of free memory; only an OS profile whose XNU reads the property sets it.

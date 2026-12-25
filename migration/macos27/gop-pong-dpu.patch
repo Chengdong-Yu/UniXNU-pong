@@ -1,0 +1,134 @@
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -35,3 +35,8 @@
+ extern "C" void native_legacy_client_enter(task_t,uint32_t);
+ extern "C" void native_legacy_client_observed(IOReturn,IOUserClient *);
++extern "C" bool pong_macos_dpu_prepare(const PE_Video *);
++extern "C" uint32_t pong_macos_dpu_map(unsigned, const uint64_t *, unsigned);
++extern "C" bool pong_macos_dpu_submit(uint32_t, uint32_t);
++extern "C" int pong_macos_dpu_complete(void);
++
+ extern "C" void native_legacy_pm_observed(unsigned,IOReturn,unsigned long);
+@@ -288,5 +293,3 @@
+     static constexpr unsigned kDirectSlots=4;
+     DirectSlot directSlots[kDirectSlots]={};
+-    IOMemoryMap *mdpMap=nullptr;
+-    volatile uint32_t *mdp=nullptr;
+     uint64_t *directPages=nullptr;
+@@ -303,4 +306,4 @@
+     IOTimerEventSource *fenceTimer=nullptr;
+     bool directOn=false,directBoot=true;
+-    static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;
++    bool directFailed=false;
+     void startFenceTimer() {
+@@ -315,17 +318,15 @@
+     void startDirect() {
+         unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
+-        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary || !fenceTimer)return;
+-        IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);
+-        mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
+-        if(memory)memory->release();
++        PE_Video video={};
++        if(mode!=2 || !primary || !fenceTimer || PE_current_console(&video) || !pong_macos_dpu_prepare(&video))return;
+         directPages=static_cast<uint64_t *>(IOMallocData(8192*sizeof(uint64_t)));
+         IOWorkLoop *loop=getWorkLoop();
+         latchTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::latchFired):nullptr;
+-        if(!mdpMap || !directPages || !latchTimer || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {
+-            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);
++        if(!directPages || !latchTimer || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {
++            OSSafeReleaseNULL(latchTimer);
+             if(directPages){IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;}
++            IOLog("Pong DPU SKIP: display workloop resources unavailable\n");
+             return;
+         }
+-        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());
+         directOn=true;gDirectDisplay=this;
+     }
+@@ -344,7 +346,4 @@
+-    void flip(uint32_t iova,uint32_t stride) {
+-        shownStride=stride;
+-        for(uint32_t vig:kVig){mdp[(vig+0x14)/4]=iova;mdp[(vig+0x24)/4]=stride&0xffff;}
+-        __asm__ volatile("dsb sy" ::: "memory");
+-        mdp[kCtlFlush/4]=0x3;
+-        __asm__ volatile("dsb sy" ::: "memory");
++    bool flip(uint32_t iova,uint32_t stride) {
++        if(!pong_macos_dpu_submit(iova,stride))return false;
++        shownStride=stride;return true;
+     }
+@@ -375,3 +374,3 @@
+-        const uint32_t iova=ok?native_ufs_dpu_map(unsigned(pick),directPages,count):0;
++        const uint32_t iova=ok?pong_macos_dpu_map(unsigned(pick),directPages,count):0;
+         if(!iova){memory->complete();native_legacy_direct[2]=native_legacy_direct[2]+1;return -1;}
+         surface->retain();memory->retain();
+@@ -426,21 +424,18 @@
+     static void latchFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->latchTick();}
+     void latchTick() {
+         if(!latchRequest)return;
++        const int result=pong_macos_dpu_complete();
++        if(!result){latchTimer->setTimeoutUS(500);return;}
++        if(result<0){directFailed=true;latchRequest=nullptr;stat(12);return;}
+         uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-latchStart,&ns);
+-        gpuTraceEvent(GpuTraceDisplayLatch,0,traceId(latchRequest),mdp[kCtlFlush/4],ns,shownSlot,pendingSlot);
+-        if((mdp[kCtlFlush/4]&0x3) && ns<50000000ull){latchTimer->setTimeoutUS(500);return;}
+-        if(ns>=50000000ull)native_legacy_direct[3]=native_legacy_direct[3]+1;
+         const uint32_t us=uint32_t(ns/1000);
+         if(us>native_legacy_direct[4])native_legacy_direct[4]=us;
+         native_legacy_direct[5]=native_legacy_direct[5]+us;
+         shownSlot=pendingSlot;pendingSlot=-1;
+         stat(10);note(5,shownSlot,latchRequest);
+         const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
+         finishTransfer(request,true);
+     }
+-    // Back to the boot loader's memory (the blank frame and the copy are drawn there).
+     void directToBoot() {
+-        if(!directOn || directBoot)return;
+-        flip(kBootIova,kBootStride);directBoot=true;shownSlot=-1;
+-        native_legacy_direct[8]=native_legacy_direct[8]+1;
++        if(!directBoot)directFailed=true;
+     }
+@@ -618,3 +616,3 @@
+-        if(transferred){stat(2);return;}
++        if(transferred || directFailed){stat(2);return;}
+         const OriginalLegacySwapRequest *request=pendingSwapRequest();
+         if(!request || !isValidated(request)){stat(4);return;}
+@@ -627,4 +625,5 @@
+         OSObject *surface=nullptr;
+         memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));
+         if(!surface) {
++            if(!directBoot){native_legacy_transfer_observed(kIOReturnUnsupported,request,0);return;}
+             // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
+@@ -664,7 +663,7 @@
+            !native_legacy_surface_bounds(width,height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
+             native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
+         }
+-        if(!directOn && pong_mac_adreno_fence_required()) {
++        if(pong_mac_adreno_fence_required()) {
+             if(!fenceTimer) {
+                 native_legacy_transfer_observed(kIOReturnNotReady,request,0);
+                 return;
+@@ -698,9 +697,8 @@
+         if(directOn && !half && !gpuBypass && latchRequest)stat(5);
+-        if(directOn && !half && !gpuBypass && !latchRequest) {
+-            if(!gpuWrote(request)) {transferred=true;return;}
++        if(directOn && native_legacy_surface_format(surface)==0x42475241 && !gpuBypass && !latchRequest) {
+             const int slot=directSlot(surface,memory);
+-            if(slot>=0) {
++            if(slot>=0 && sourceStride<=0xffff && flip(directSlots[slot].iova,uint32_t(sourceStride))) {
+                 native_legacy_swap_stage(1);
+-                flip(directSlots[slot].iova,uint32_t(sourceStride));directBoot=false;
++                directBoot=false;
+                 native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
+                 stat(9);note(4,slot,request);noteFlipDelay(request);
+@@ -711,5 +709,5 @@
+             native_legacy_direct[7]=native_legacy_direct[7]+1;
+         }
+-        directToBoot();
++        if(!directBoot){native_legacy_transfer_observed(kIOReturnUnsupported,request,0);return;}
+         stat(7);note(7,-1,request);
+         if(!gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
+@@ -830,3 +828,4 @@
+     bool cancelSwapsAfterTimeout() override {
+         native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;
++        if(latchRequest)directFailed=true;
+         if(fenceTimer)fenceTimer->cancelTimeout();

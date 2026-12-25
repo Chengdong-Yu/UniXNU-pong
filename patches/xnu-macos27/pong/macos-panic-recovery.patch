@@ -1,0 +1,291 @@
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -352,16 +352,112 @@
+ #if defined(ARM64_BOARD_CONFIG_PONG) && !CONFIG_SPTM
+ extern int vsnprintf(char *, size_t, const char *, va_list) __printflike(3, 0);
+ 
+ static uintptr_t pong_log_base;
+ static unsigned int pong_log_bytes = 52;
+ static unsigned int pong_log_busy;
+ static unsigned int pong_log_panicked;
++static unsigned int pong_log_panic_written;
++static unsigned int pong_recovery_attempted;
++static volatile uint32_t *pong_recovery_observer;
++static volatile uint32_t *pong_recovery_channel;
++static volatile uint32_t *pong_recovery_imem;
++
++enum {
++	PONG_SPMI_PPID_SDAM = 0x71,
++	PONG_SPMI_REBOOT_CELL = 0x48,
++	PONG_SPMI_OWNER_APPS = 0,
++	PONG_REBOOT_REASON_RECOVERY = 1,
++	PONG_IMEM_REASON_RECOVERY = 0x77665502,
++};
++
++static uint32_t
++pong_recovery_read(volatile const uint32_t *registers, unsigned int offset)
++{
++	uint32_t value = registers[offset / sizeof(*registers)];
++	__asm__ volatile("dmb oshld" ::: "memory");
++	return value;
++}
++
++static void
++pong_recovery_write(volatile uint32_t *registers, unsigned int offset, uint32_t value)
++{
++	registers[offset / sizeof(*registers)] = value;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static bool
++pong_recovery_wait(volatile const uint32_t *registers)
++{
++	for (unsigned int poll = 0; poll < 100000; ++poll) {
++		const uint32_t status = pong_recovery_read(registers, 8);
++		if (status & 1) {
++			return (status & 15) == 1;
++		}
++	}
++	return false;
++}
++
++static bool
++pong_recovery_read_cell(uint8_t *value)
++{
++	pong_recovery_write(pong_recovery_observer, 0, (1U << 27) | (PONG_SPMI_REBOOT_CELL << 4));
++	if (!pong_recovery_wait(pong_recovery_observer)) {
++		return false;
++	}
++	*value = (uint8_t)pong_recovery_read(pong_recovery_observer, 0x18);
++	return true;
++}
++
++static bool
++pong_recovery_prepare(void)
++{
++	uint32_t enabled = 0;
++	if (!PE_parse_boot_argn("pong_panic_rec", &enabled, sizeof(enabled)) || enabled != 1) {
++		return false;
++	}
++
++	volatile const uint32_t *core = (volatile const uint32_t *)ml_io_map(0xc400000, 0x3000);
++	volatile const uint32_t *config = (volatile const uint32_t *)ml_io_map(0xc42d000, 0x1000);
++	if (!core || !config) {
++		return false;
++	}
++	const uint32_t version = pong_recovery_read(core, 0);
++	const uint32_t count = pong_recovery_read(core, 4) & 0x7ff;
++	if (version < 0x70000000 || version >= 0x80000000 || count == 0 || count > 1024) {
++		return false;
++	}
++
++	for (unsigned int apid = 0; apid < count; ++apid) {
++		const uint32_t ppid = (pong_recovery_read(core, 0x2000 + 4 * apid) >> 8) & 0xfff;
++		if (ppid != PONG_SPMI_PPID_SDAM ||
++		    (pong_recovery_read(config, 4 * apid) & 7) != PONG_SPMI_OWNER_APPS) {
++			continue;
++		}
++		const uintptr_t observer_page = trunc_page(0xc440000 + 0x20 * apid);
++		const uintptr_t observer_offset = 0xc440000 + 0x20 * apid - observer_page;
++		const uintptr_t observer_map = ml_io_map(observer_page, PAGE_SIZE);
++		pong_recovery_channel = (volatile uint32_t *)ml_io_map(0xc500000 + 0x1000 * apid, PAGE_SIZE);
++		const uintptr_t imem_map = ml_io_map(trunc_page(0x146aa65c), PAGE_SIZE);
++		if (!observer_map || !pong_recovery_channel || !imem_map) {
++			return false;
++		}
++		pong_recovery_observer = (volatile uint32_t *)(observer_map + observer_offset);
++		uint8_t present;
++		if (!pong_recovery_read_cell(&present)) {
++			return false;
++		}
++		__atomic_store_n(&pong_recovery_imem,
++		    (volatile uint32_t *)(imem_map + (0x146aa65c & PAGE_MASK)), __ATOMIC_RELEASE);
++		return true;
++	}
++	return false;
++}
+ 
+-static void
++static bool
+ pong_boot_append(const char *prefix, const char *text, unsigned int limit)
+ {
+ 	const uintptr_t base = __atomic_load_n(&pong_log_base, __ATOMIC_ACQUIRE);
+ 	if (!base || __atomic_exchange_n(&pong_log_busy, 1, __ATOMIC_ACQUIRE)) {
+-		return;
++		return false;
+ 	}
+ 	const unsigned int begin = pong_log_bytes;
+@@ -382,6 +478,8 @@ pong_boot_append(const char *prefix, const char *text, unsigned int limit)
+ 		header[2] = pong_log_bytes;
+ 		CleanPoC_DcacheRegion(base, 12);
+ 	}
++	const bool written = pong_log_bytes != begin;
+ 	__atomic_store_n(&pong_log_busy, 0, __ATOMIC_RELEASE);
++	return written;
+ }
+ 
+@@ -391,12 +489,61 @@ pong_boot_panic(const char *format, va_list *args)
+ 	    __atomic_exchange_n(&pong_log_panicked, 1, __ATOMIC_ACQUIRE)) {
+ 		return;
+ 	}
+-	char message[512];
++	char message[1024];
+ 	va_list copy;
+ 	va_copy(copy, *args);
+ 	vsnprintf(message, sizeof(message), format, copy);
+ 	va_end(copy);
+-	pong_boot_append("PONG panic: ", message, 4096 - 12);
++	if (pong_boot_append("PONG panic: ", message, 4096 - 12 - 96)) {
++		__atomic_store_n(&pong_log_panic_written, 1, __ATOMIC_RELEASE);
++	} else {
++		__atomic_store_n(&pong_log_panicked, 0, __ATOMIC_RELEASE);
++	}
++}
++
++bool
++pong_boot_panic_recorded(void)
++{
++	return __atomic_load_n(&pong_log_panic_written, __ATOMIC_ACQUIRE) != 0;
++}
++
++void
++pong_panic_recover(void)
++{
++	volatile uint32_t *imem = __atomic_load_n(&pong_recovery_imem, __ATOMIC_ACQUIRE);
++	if (!imem || !pong_boot_panic_recorded() ||
++	    __atomic_exchange_n(&pong_recovery_attempted, 1, __ATOMIC_ACQ_REL)) {
++		return;
++	}
++
++	uint8_t before, after;
++	if (!pong_recovery_read_cell(&before)) {
++		pong_boot_append("PONG rec: ", "SDAM read failed", 4096 - 12);
++		return;
++	}
++	const uint8_t reason = (before & 1) | (PONG_REBOOT_REASON_RECOVERY << 1);
++	pong_recovery_write(pong_recovery_channel, 0x10, reason);
++	pong_recovery_write(pong_recovery_channel, 0, PONG_SPMI_REBOOT_CELL << 4);
++	if (!pong_recovery_wait(pong_recovery_channel) || !pong_recovery_read_cell(&after) || after != reason) {
++		pong_boot_append("PONG rec: ", "SDAM recovery selection failed", 4096 - 12);
++		return;
++	}
++	pong_recovery_write(imem, 0, PONG_IMEM_REASON_RECOVERY);
++	if (pong_recovery_read(imem, 0) != PONG_IMEM_REASON_RECOVERY) {
++		pong_boot_append("PONG rec: ", "IMEM recovery selection failed", 4096 - 12);
++		return;
++	}
++
++	pong_boot_append("PONG rec: ", "PSCI reset requested", 4096 - 12);
++	__asm__ volatile("dsb sy" ::: "memory");
++	register uint64_t reset_function __asm__("x0") = 0x84000009;
++	register uint64_t argument_one __asm__("x1") = 0;
++	register uint64_t argument_two __asm__("x2") = 0;
++	register uint64_t argument_three __asm__("x3") = 0;
++	__asm__ volatile("smc #0" : "+r"(reset_function), "+r"(argument_one), "+r"(argument_two),
++	    "+r"(argument_three) :: "memory", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
++	    "x12", "x13", "x14", "x15", "x16", "x17");
++	pong_boot_append("PONG rec: ", "PSCI reset returned", 4096 - 12);
+ }
+ #endif
+ 
+@@ -686,6 +833,11 @@ arm_init(
+ 		if (pong_boot_record) {
+ 			__atomic_store_n(&pong_log_base, (uintptr_t)pong_boot_record, __ATOMIC_RELEASE);
+ 			pong_boot_checkpoint("arm_vm_init returned");
++			if (pong_recovery_prepare()) {
++				pong_boot_checkpoint("panic-to-REC ready");
++			} else {
++				pong_boot_checkpoint("panic-to-REC unavailable");
++			}
+ 		}
+ #endif
+ 	}
+diff --git a/osfmk/arm64/pong_boot_log.h b/osfmk/arm64/pong_boot_log.h
+--- a/osfmk/arm64/pong_boot_log.h
++++ b/osfmk/arm64/pong_boot_log.h
+@@ -1,6 +1,7 @@
+ #ifndef _ARM64_PONG_BOOT_LOG_H_
+ #define _ARM64_PONG_BOOT_LOG_H_
+ 
++#include <stdbool.h>
+ #include <stdarg.h>
+ #if defined(__arm64__)
+ #include <pexpert/arm64/board_config.h>
+@@ -8,11 +9,15 @@
+ 
+ #if defined(ARM64_BOARD_CONFIG_PONG) && !CONFIG_SPTM
+ void pong_boot_checkpoint(const char *);
+ void pong_boot_panic(const char *, va_list *);
++bool pong_boot_panic_recorded(void);
++void pong_panic_recover(void);
+ #else
+ static inline void pong_boot_checkpoint(const char *message __attribute__((unused))) {}
+ static inline void pong_boot_panic(const char *format __attribute__((unused)),
+     va_list *args __attribute__((unused))) {}
++static inline bool pong_boot_panic_recorded(void) { return false; }
++static inline void pong_panic_recover(void) {}
+ #endif
+ 
+ #endif
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -844,6 +844,10 @@
+ static void
+ check_and_handle_nested_panic(uint64_t panic_options_mask, unsigned long panic_caller, const char *db_panic_str, va_list *db_panic_args)
+ {
++	if (CPUDEBUGGERCOUNT > 1) {
++		pong_panic_recover();
++	}
+-	if ((CPUDEBUGGERCOUNT > 1) && (CPUDEBUGGERCOUNT < max_debugger_entry_count)) {
++	if ((CPUDEBUGGERCOUNT > 1) && (CPUDEBUGGERCOUNT < max_debugger_entry_count) &&
++	    (!pong_boot_panic_recorded() || CPUDEBUGGERCOUNT == 2)) {
+ 		// Note: this is the first indication in the panic log or serial that we are off the rails...
+ 		//
+@@ -866,7 +870,7 @@
+ 		// print the *new* panic string to the console, we might not get it by other means...
+ 		// TODO: I tried to write this stuff to the paniclog, but the serial output gets corrupted and the panicstring in the ips file is <mysterious>
+ 		// rdar://87846117 (NestedPanic: output panic string to paniclog)
+-		if (db_panic_str) {
++		if (db_panic_str && !pong_boot_panic_recorded()) {
+ 			printf("Nested panic string:\n");
+ #pragma clang diagnostic push
+ #pragma clang diagnostic ignored "-Wformat-nonliteral"
+@@ -1265,6 +1269,7 @@
+ 		pong_boot_panic(panic_format_str, panic_args);
+ 	}
+ 	if (PE_kputc == NULL) {
++		pong_panic_recover();
+ 		char buf[EARLY_PANIC_BUFLEN];
+ 		vsnprintf(buf, EARLY_PANIC_BUFLEN, panic_format_str, *panic_args);
+ 		paniclog_append_noflush("panic: %s\n", buf);
+@@ -1536,6 +1541,7 @@
+ 		 * hooked up for embedded
+ 		 */
+ 		SavePanicInfo(debugger_message, debugger_panic_data, debugger_panic_options, debugger_panic_initiator);
++		pong_panic_recover();
+ 
+ #if DEVELOPMENT || DEBUG
+ 		INJECT_NESTED_PANIC_IF_REQUESTED(PANIC_TEST_CASE_RECURPANIC_POSTLOG);
+diff --git a/osfmk/arm/model_dep.c b/osfmk/arm/model_dep.c
+--- a/osfmk/arm/model_dep.c
++++ b/osfmk/arm/model_dep.c
+@@ -38,6 +38,7 @@
+ #include <mach/clock_types.h>
+ #include <mach/machine.h>
+ #include <mach/kmod.h>
++#include <arm64/pong_boot_log.h>
+ #include <pexpert/boot.h>
+ #include <pexpert/pexpert.h>
+ 
+@@ -947,6 +948,9 @@ SavePanicInfo(
+ 	 * and see your PC here, look down a few frames to see your
+ 	 * early-boot panic there.
+ 	 */
++	if (!panic_info || panic_info->eph_panic_log_offset == 0) {
++		pong_panic_recover();
++	}
+ 	while (!panic_info || panic_info->eph_panic_log_offset == 0) {
+ 		// rdar://87170225 (PanicHardening: audit panic code for naked spinloops)
+ 		// rdar://88094367 (Add test hooks for panic at different stages in XNU)

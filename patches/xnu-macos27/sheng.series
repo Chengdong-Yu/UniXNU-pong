@@ -1,0 +1,9 @@
+# Selected Sheng xnu-12377 changes for Pong macOS, in upstream order.
+sheng/zzye-sheng-cpu-idle.patch
+sheng/source-storage-runtime.patch
+sheng/sheng-native-4k-compat.patch
+sheng/vmwait-dyld-pager-source-release.patch
+sheng/zzzzzz-sheng-latency-trace.patch
+sheng/zzzzzzzzz-sheng-unnest-trace.patch
+sheng/sheng-main-thread-profile.patch
+sheng/zzzzzzzzzz-sheng-sigp-reinit-assert.patch

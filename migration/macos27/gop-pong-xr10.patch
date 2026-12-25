@@ -1,0 +1,138 @@
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -11,4 +11,5 @@
+ #include "NativeGOPWire.h"
+ #include "NativeHalfCodes.h"
+ #include "PongMacDisplayMode.h"
++#include "PongMacXr10.h"
+ #include <IOKit/IOLib.h>
+@@ -41,5 +42,5 @@
+ extern "C" void *pong_macos_dpu_back_buffer(void);
+ extern "C" bool pong_macos_dpu_present_buffer(void *);
+-extern "C" bool pong_macos_half_surface_layout(OSObject *,uint32_t,uint32_t,uint64_t *,uint64_t *,uint64_t *);
++extern "C" bool pong_macos_wide_surface_layout(OSObject *,uint32_t,uint32_t,uint64_t *,uint64_t *,uint64_t *);
+ 
+ static bool pongLandscape;
+@@ -140,5 +141,8 @@
+ static inline bool nativeHalf(uint32_t format,uint32_t planes) {
+-    return (format==0x52476841 && !planes) || (format==0x26773461 && planes==1);
++    return format==0x52476841 && !planes;
++}
++static inline bool nativeXr10(uint32_t format,uint32_t planes) {
++    return (format==0x77343061 && !planes) || (format==0x26773461 && planes==1);
+ }
+-static inline bool nativeScanoutFormat(uint32_t format,uint32_t planes) {return nativeBgra(format,planes) || nativeHalf(format,planes);}
++static inline bool nativeScanoutFormat(uint32_t format,uint32_t planes) {return nativeBgra(format,planes) || nativeHalf(format,planes) || nativeXr10(format,planes);}
+ // One byte per positive half bit pattern (32768); negative values and NaNs give 0, values of 1.0 and above 255.
+@@ -171,12 +175,12 @@
+-static bool convertHalfRows(volatile void *dst,uint64_t dstLength,uint64_t dstStride,const void *src,uint64_t srcLength,uint64_t srcStride,
+-                            uint32_t width,uint32_t height) {
+-    const uint8_t *table=halfTable();
+-    if(!table || dstStride<uint64_t(width)*4 || srcStride<uint64_t(width)*8 || !height ||
++static bool convertWideRows(volatile void *dst,uint64_t dstLength,uint64_t dstStride,const void *src,uint64_t srcLength,uint64_t srcStride,
++                            uint32_t width,uint32_t height,bool xr10) {
++    const uint8_t *table=xr10?nullptr:halfTable();
++    if((!xr10 && !table) || dstStride<uint64_t(width)*4 || srcStride<uint64_t(width)*8 || !height ||
+        dstStride*(height-1)+uint64_t(width)*4>dstLength || srcStride*(height-1)+uint64_t(width)*8>srcLength)return false;
+     for(uint32_t y=0;y<height;++y) {
+         const uint64_t *in=reinterpret_cast<const uint64_t *>(static_cast<const uint8_t *>(src)+srcStride*y);
+         volatile uint32_t *out=reinterpret_cast<volatile uint32_t *>(static_cast<volatile uint8_t *>(dst)+dstStride*y);
+-        for(uint32_t x=0;x<width;++x)out[x]=halfPixel(in[x],table);
++        for(uint32_t x=0;x<width;++x)out[x]=xr10?PongMacXr10::pixel(in[x]):halfPixel(in[x],table);
+     }
+     return true;
+ }
+@@ -352,5 +356,5 @@
+     }
+     bool presentPanel(const OriginalLegacySwapRequest *request,const void *source,uint64_t sourceLength,
+-                      uint64_t sourceStride,bool half) {
++                      uint64_t sourceStride,bool half,bool xr10=false) {
+         using namespace PongMacDisplayMode;
+         constexpr uint64_t length=uint64_t(Pitch)*Height;
+@@ -364,8 +368,10 @@
+         if(!source) {
+             converted=native_legacy_fill_pixels(pixels,length,Pitch,Width,Height,0xff000000u);
+         } else if(!pong_macos_display_landscape()) {
+-            converted=half?convertHalfRows(pixels,length,Pitch,source,sourceLength,sourceStride,Width,Height):
++            converted=(half || xr10)?convertWideRows(pixels,length,Pitch,source,sourceLength,sourceStride,Width,Height,xr10):
+                 native_legacy_copy_pixels(pixels,length,Pitch,source,sourceLength,sourceStride,Width,Height);
++        } else if(xr10) {
++            converted=rotatePanel<uint64_t>(pixels,source,sourceLength,sourceStride,PongMacXr10::pixel);
+         } else if(half) {
+             const uint8_t *table=halfTable();
+             converted=table && rotatePanel<uint64_t>(pixels,source,sourceLength,sourceStride,
+@@ -380,6 +386,6 @@
+         }
+         native_legacy_copy_timing_observed(mach_absolute_time()-start,length);
+         native_legacy_swap_stage(1);
+-        countFormat(half?9:8);
++        countFormat((half || xr10)?9:8);
+         stat(9);note(4,-1,request);noteFlipDelay(request);
+         beginDpuLatch(request,length);
+@@ -667,10 +673,12 @@
+         uint64_t sourceStride=native_legacy_surface_stride(surface);
+         uint64_t allocation=native_legacy_surface_allocation(surface);
+         uint64_t sourceOffset=0;
+-        const bool half=nativeHalf(native_legacy_surface_format(surface),native_legacy_surface_planes(surface));
++        const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
++        const bool half=nativeHalf(format,planes),xr10=nativeXr10(format,planes);
++        const bool wide=half || xr10;
+         if(!memory || !memory->metaCast("IOMemoryDescriptor") ||
+-           !(half?pong_macos_half_surface_layout(surface,width,height,&sourceOffset,&sourceStride,&allocation):
++           !(wide?pong_macos_wide_surface_layout(surface,width,height,&sourceOffset,&sourceStride,&allocation):
+                native_legacy_surface_bounds(width,height,sourceStride,allocation,memory->getLength())) ||
+            native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||
+-           !nativeScanoutFormat(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) ||
++           !nativeScanoutFormat(format,planes) ||
+            (!directOn && (PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
+@@ -693,6 +701,4 @@
+         noteSurface(surface,memory);
+-        if(half) {
+-            // Every 32nd half-float frame: the centre pixel's four raw components and the sample count, for the boot log. They tell
+-            // whether a compositor writes linear or encoded values (a mid grey is 0.214 linear and 0.5 encoded).
++        if(wide) {
+             static uint32_t tick;
+             if((tick++&31)==0) {
+@@ -707,5 +715,5 @@
+         }
+         stat(7);note(7,-1,request);
+-        if(!directOn && !sourceOffset && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
++        if(!xr10 && !directOn && !sourceOffset && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
+             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
+             native_legacy_swap_stage(1);countFormat(half?7:6);
+@@ -729,16 +736,16 @@
+         flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)source->getLength(),false);
+         if(directOn) {
+             presentPanel(request,reinterpret_cast<const void *>(source->getVirtualAddress()+sourceOffset),
+-                         source->getLength()-sourceOffset,sourceStride,half);
++                         source->getLength()-sourceOffset,sourceStride,half,xr10);
+             source->release();
+             return;
+         }
+-        if(half) {
++        if(wide) {
+             if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+             uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
+-            if(!convertHalfRows(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,
++            if(!convertWideRows(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),bootMapping->getLength(),video.v_rowBytes,
+                 reinterpret_cast<const void *>(source->getVirtualAddress()+sourceOffset),
+-                source->getLength()-sourceOffset,sourceStride,width,height)) {
++                source->getLength()-sourceOffset,sourceStride,width,height,xr10)) {
+                 OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+             }
+             __asm__ volatile("dsb sy" ::: "memory");
+@@ -950,11 +956,11 @@
+                     const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
+                     uint64_t offset=0,stride=native_legacy_surface_stride(surface),allocation=native_legacy_surface_allocation(surface);
+-                    const bool half=nativeHalf(format,planes);
++                    const bool wide=nativeHalf(format,planes) || nativeXr10(format,planes);
+                     if(native_legacy_surface_width(surface)>=width && native_legacy_surface_height(surface)>=height &&
+                        nativeScanoutFormat(format,planes) &&
+                        memory && memory->metaCast("IOMemoryDescriptor") &&
+-                       (half?pong_macos_half_surface_layout(surface,width,height,&offset,&stride,&allocation):
++                       (wide?pong_macos_wide_surface_layout(surface,width,height,&offset,&stride,&allocation):
+                            native_legacy_surface_bounds(width,height,stride,allocation,memory->getLength()))) {
+                         reason=0;accepted=true;
+-                        countFormat(nativeHalf(format,planes)?2:format==0x26424741?1:0);
++                        countFormat(wide?2:format==0x26424741?1:0);
+                     } else {

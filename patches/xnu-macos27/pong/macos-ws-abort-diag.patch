@@ -1,0 +1,129 @@
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2389,6 +2389,126 @@
+ 			} else {
+ 				printf("exit: pid %d %s status %#x\n", proc_getpid(p), p->p_comm, exitval);
+ 			}
++			if (exitval == 6 && !strncmp(p->p_comm, "WindowServer", 12)) {
++				static char ws_chunk[4097];
++				static int ws_busy;
++				if (!__atomic_exchange_n(&ws_busy, 1, __ATOMIC_ACQUIRE)) {
++					extern kern_return_t vm_map_region_recurse_64(vm_map_t, vm_map_offset_ut *, vm_map_size_ut *,
++					    natural_t *, vm_region_submap_info_64_t, mach_msg_type_number_t *);
++					uintptr_t wbt[16] = {0};
++					struct backtrace_user_info wbtinfo = BTUINFO_INIT;
++					unsigned int wn = backtrace_user(wbt, 16, NULL, &wbtinfo);
++					printf("WS-BT: pid=%d n=%u err=%d trunc=%d:", proc_getpid(p), wn, wbtinfo.btui_error, (int)(wbtinfo.btui_info & BTI_TRUNCATED));
++					for (unsigned int wi = 0; wi < wn; ++wi) {
++						printf(" %#lx", (unsigned long)wbt[wi]);
++					}
++					printf("\n");
++					vm_map_t wmap = current_map();
++					vm_map_offset_t waddr = 0;
++					uint64_t wscanned = 0;
++					int whits = 0;
++					while (wscanned < (128ULL << 20) && whits < 8) {
++						vm_map_size_t wsz = 0;
++						natural_t wdepth = 0;
++						vm_region_submap_info_data_64_t winfo;
++						mach_msg_type_number_t wcnt = VM_REGION_SUBMAP_INFO_V2_COUNT_64;
++						if (vm_map_region_recurse_64(wmap, (vm_map_offset_ut *)&waddr, (vm_map_size_ut *)&wsz, &wdepth, (vm_region_submap_info_64_t)&winfo, &wcnt) != KERN_SUCCESS)
++							break;
++						if (!wsz || waddr + wsz <= waddr)
++							break;
++						vm_map_offset_t wbase = waddr;
++						waddr += wsz;
++						if (winfo.is_submap || (winfo.protection & (VM_PROT_READ | VM_PROT_WRITE)) != (VM_PROT_READ | VM_PROT_WRITE) ||
++						    winfo.user_tag < 1 || winfo.user_tag > 11)
++							continue;
++						for (vm_map_size_t woff = 0; woff < wsz && whits < 8; woff += 4096) {
++							size_t wlen = (wsz - woff) < 4096 ? (size_t)(wsz - woff) : 4096;
++							if (copyin((user_addr_t)(wbase + woff), ws_chunk, wlen))
++								continue;
++							wscanned += wlen;
++							size_t wst = 0;
++							for (size_t wi = 0; wi <= wlen && whits < 8; ++wi) {
++								if (wi < wlen && (unsigned char)ws_chunk[wi] >= 0x20 && (unsigned char)ws_chunk[wi] < 0x7f)
++									continue;
++								size_t wrun = wi - wst;
++								if (wrun >= 20) {
++									char sv = ws_chunk[wi];
++									ws_chunk[wi] = 0;
++									const char *s = ws_chunk + wst;
++									if (strnstr(s, "uncaught exception", wrun) || strnstr(s, "Terminating app", wrun) ||
++									    strnstr(s, "Assertion failed", wrun) || strnstr(s, "fatal error", wrun) ||
++									    strnstr(s, "Abort trap", wrun) || strnstr(s, "panic(", wrun) ||
++									    strnstr(s, "NativeMetal", wrun) || strnstr(s, "NM-V2", wrun) ||
++									    strnstr(s, "AGX", wrun) || strnstr(s, "QuartzCore", wrun) ||
++									    strnstr(s, "does not recognize selector", wrun) ||
++									    strnstr(s, "assertion failure", wrun) || strnstr(s, "NSInternalInconsistency", wrun) ||
++									    strnstr(s, "IOMobileFramebuffer", wrun) || strnstr(s, "MTL", wrun)) {
++										char line[240];
++										size_t m = wrun < sizeof(line) - 1 ? wrun : sizeof(line) - 1;
++										memcpy(line, s, m);
++										line[m] = 0;
++										printf("WS-ABORT[%d]: %s\n", whits++, line);
++									}
++									ws_chunk[wi] = sv;
++								}
++								wst = wi + 1;
++							}
++						}
++					}
++					__atomic_store_n(&ws_busy, 0, __ATOMIC_RELEASE);
++				}
++			}
+ 		}
+ 	}
++	if (exitval && (!strncmp(p->p_comm, "WindowServer", 12) || !strncmp(p->p_comm, "Safari", 6) || !strncmp(p->p_comm, "com.apple.WebKit", 16) || !strncmp(p->p_comm, "audiomxd", 8))) {
++		os_reason_t wr = p->p_exit_reason;
++		const char *wd = (wr != OS_REASON_NULL) ? exit_reason_get_string_desc(wr) : NULL;
++		printf("APP-EXIT: pid=%d %s status=%#x ns=%u code=%llu%s%s\n", proc_getpid(p), p->p_comm, exitval,
++		    (wr != OS_REASON_NULL) ? wr->osr_namespace : 0,
++		    (unsigned long long)((wr != OS_REASON_NULL) ? wr->osr_code : 0),
++		    wd ? " " : "", wd ? wd : "");
++		if (exitval == 6 || exitval == 11 || exitval == 10 || exitval == 5) {
++			uintptr_t abt[12] = {0};
++			struct backtrace_user_info abtinfo = BTUINFO_INIT;
++			unsigned int an = backtrace_user(abt, 12, NULL, &abtinfo);
++			printf("APP-BT: pid=%d n=%u:", proc_getpid(p), an);
++			for (unsigned int ai = 0; ai < an; ++ai) printf(" %#lx", (unsigned long)abt[ai]);
++			printf("\n");
++			if (!strncmp(p->p_comm, "WindowServer", 12)) {
++				static char wsc[4097];
++				static int wsb;
++				if (!__atomic_exchange_n(&wsb, 1, __ATOMIC_ACQUIRE)) {
++					extern kern_return_t vm_map_region_recurse_64(vm_map_t, vm_map_offset_ut *, vm_map_size_ut *,
++					    natural_t *, vm_region_submap_info_64_t, mach_msg_type_number_t *);
++					vm_map_t wm = current_map(); vm_map_offset_t wa = 0; uint64_t wscn = 0; int whit = 0;
++					while (wscn < (64ULL << 20) && whit < 8) {
++						vm_map_size_t wsz = 0; natural_t wd = 0; vm_region_submap_info_data_64_t wi2;
++						mach_msg_type_number_t wc = VM_REGION_SUBMAP_INFO_V2_COUNT_64;
++						if (vm_map_region_recurse_64(wm, (vm_map_offset_ut *)&wa, (vm_map_size_ut *)&wsz, &wd, (vm_region_submap_info_64_t)&wi2, &wc) != KERN_SUCCESS || !wsz || wa + wsz <= wa) break;
++						vm_map_offset_t wb = wa; wa += wsz;
++						if (wi2.is_submap || (wi2.protection & (VM_PROT_READ|VM_PROT_WRITE)) != (VM_PROT_READ|VM_PROT_WRITE) || wi2.user_tag < 1 || wi2.user_tag > 11) continue;
++						for (vm_map_size_t wo = 0; wo < wsz && whit < 8; wo += 4096) {
++							size_t wl = (wsz - wo) < 4096 ? (size_t)(wsz - wo) : 4096;
++							if (copyin((user_addr_t)(wb + wo), wsc, wl)) continue;
++							wscn += wl; size_t ws0 = 0;
++							for (size_t j = 0; j <= wl && whit < 8; ++j) {
++								if (j < wl && (unsigned char)wsc[j] >= 0x20 && (unsigned char)wsc[j] < 0x7f) continue;
++								size_t wr2 = j - ws0;
++								if (wr2 >= 20) {
++									char sv = wsc[j]; wsc[j] = 0; const char *ss = wsc + ws0;
++									if (strnstr(ss, "uncaught exception", wr2) || strnstr(ss, "Assertion failed", wr2) || strnstr(ss, "assert", wr2) || strnstr(ss, "fatal", wr2) || strnstr(ss, "NativeMetal", wr2) || strnstr(ss, "NM-V2", wr2) || strnstr(ss, "QuartzCore", wr2) || strnstr(ss, "SLCA", wr2) || strnstr(ss, "Cursor", wr2) || strnstr(ss, "XR10", wr2) || strnstr(ss, "mtlFmt", wr2) || strnstr(ss, "IOMobileFramebuffer", wr2)) {
++										char ln[220]; size_t m = wr2 < sizeof(ln)-1 ? wr2 : sizeof(ln)-1; memcpy(ln, ss, m); ln[m] = 0;
++										printf("WS-HINT[%d]: %s\n", whit++, ln);
++									}
++									wsc[j] = sv;
++								}
++								ws0 = j + 1;
++							}
++						}
++					}
++					__atomic_store_n(&wsb, 0, __ATOMIC_RELEASE);
++				}
++			}
++		}
++	}
+ 	KERNEL_DEBUG_CONSTANT_IST(KDEBUG_COMMON,

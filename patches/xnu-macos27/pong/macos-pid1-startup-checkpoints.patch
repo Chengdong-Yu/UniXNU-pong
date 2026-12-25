@@ -1,0 +1,29 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1298,5 +1298,8 @@ bsd_autoconf(void)
+ 	bsd_init_kprintf("bsd_do_post - done");
+ 
++	extern void pong_boot_checkpoint(const char *) __attribute__((weak_import));
++	if (&pong_boot_checkpoint) pong_boot_checkpoint("pid1: load_init_program enter");
+ 	load_init_program(p);
++	if (&pong_boot_checkpoint) pong_boot_checkpoint("pid1: load_init_program returned");
+ 	lock_trace = 1;
+ }
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9756,7 +9756,12 @@ load_init_program(proc_t p)
+ #endif
+ 	boot_progress_stage("Data mount returned");
+-	if (data_error) panic("offline scratch Data mount failed: %d", data_error);
++	if (data_error) {
++		panic("offline Data mount failed: %d stage=%d device=%.32s", data_error,
++		    native_owner_data_stage, native_owner_data_device_path);
++	}
+ #endif
+ #if CONFIG_MEMORYSTATUS
++	pong_boot_checkpoint("memorystatus snapshot enter");
+ 	(void) memorystatus_init_at_boot_snapshot();
++	pong_boot_checkpoint("memorystatus snapshot returned");
+ #endif /* CONFIG_MEMORYSTATUS */

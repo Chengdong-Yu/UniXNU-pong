@@ -1,0 +1,27 @@
+--- a/bsd/kern/kern_proc.c
++++ b/bsd/kern/kern_proc.c
+@@ -3532,16 +3532,14 @@
+ 
+ 		void* osent = csblob_os_entitlements_get(blob);
+ 		#if defined(ARM64_BOARD_CONFIG_PONG) && (DEVELOPMENT || DEBUG)
+-		/* Darwin24 normally obtains XML through the closed OSEntitlements
+-		 * object. Pong's development adapter reads the real embedded blob
+-		 * instead, as the Darwin22 csops path did. Never return success with
+-		 * the caller's entitlement header left untouched. Keep the native
+-		 * blob/special-slot checks and csops short-buffer/error semantics. */
+-		if (osent == NULL) {
+-			error = csblob_get_entitlements(blob, &start, &length);
+-			if (error == 0) error = csops_copy_token(start, length, usize, uaddr);
+-			goto out;
+-		}
++		/* The development AMFI has no closed OSEntitlements XML serializer,
++		 * even if a native path allocated a non-NULL wrapper. Always expose
++		 * this process's actual embedded entitlement blob through csops.
++		 * Retain native code-signature lookup and short-buffer semantics;
++		 * absent entitlements return absence, never untouched caller memory. */
++		error = csblob_get_entitlements(blob, &start, &length);
++		if (error == 0) error = csops_copy_token(start, length, usize, uaddr);
++		goto out;
+ 		#endif
+ 		if (!osent || amfi == NULL || amfi->OSEntitlements_get_xml == NULL) {
+ 			goto out;

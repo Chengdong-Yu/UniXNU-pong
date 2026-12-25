@@ -1,0 +1,474 @@
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -9,6 +9,7 @@
+ #include "OriginalLegacyFramebufferABI.h"
+ #include "NativeGOPWire.h"
+ #include "NativeHalfCodes.h"
++#include "PongMacDisplayMode.h"
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOMemoryDescriptor.h>
+ #include <IOKit/IOWorkLoop.h>
+@@ -35,11 +36,17 @@
+ extern "C" void native_legacy_client_enter(task_t,uint32_t);
+ extern "C" void native_legacy_client_observed(IOReturn,IOUserClient *);
+ extern "C" bool pong_macos_dpu_prepare(const PE_Video *);
+-extern "C" uint32_t pong_macos_dpu_map(unsigned, const uint64_t *, unsigned);
+-extern "C" bool pong_macos_dpu_submit(uint32_t, uint32_t);
+ extern "C" int pong_macos_dpu_complete(void);
++extern "C" unsigned int pong_macos_dpu_refresh_hz(void);
++extern "C" void *pong_macos_dpu_back_buffer(void);
++extern "C" bool pong_macos_dpu_present_buffer(void *);
+ extern "C" bool pong_macos_half_surface_layout(OSObject *,uint32_t,uint32_t,uint64_t *,uint64_t *,uint64_t *);
+ 
++static bool pongLandscape;
++extern "C" bool pong_macos_display_landscape(void) {
++    return __atomic_load_n(&pongLandscape,__ATOMIC_ACQUIRE);
++}
++
+ extern "C" void native_legacy_pm_observed(unsigned,IOReturn,unsigned long);
+ extern "C" IOMemoryDescriptor *native_legacy_surface_descriptor(OSObject *);
+ extern "C" uint64_t native_legacy_surface_width(OSObject *),native_legacy_surface_height(OSObject *);
+@@ -119,8 +126,8 @@
+ extern "C" void native_legacy_vsync_notify(void *display,uint64_t timestamp,uint64_t continuousTime,uint64_t interval);
+ // The panel's refresh rate in Hz for the tick and the refresh properties below (0: none, the render server's own 1/60 s). By default
+ // boot-arg vsync; a platform may answer otherwise (its display device's mode).
+-extern "C" __attribute__((weak)) unsigned native_legacy_refresh_hz(void) {
+-    unsigned hz=0;PE_parse_boot_argn("vsync",&hz,sizeof(hz));return hz;
++extern "C" unsigned native_legacy_refresh_hz(void) {
++    return pong_macos_dpu_refresh_hz();
+ }
+ // The unchanged original setDisplayRefreshProperties: publishes IOMFBDisplayRefresh from slot 301 (getRefreshAttributes below).
+ extern "C" bool native_legacy_set_refresh_properties(void *display);
+@@ -155,6 +162,12 @@
+     return table;
+ }
+ // Rows of RGBA half floats to the scanout's BGRA rows (alpha opaque). Returns false when the table cannot be made or a row runs past either end.
++static uint32_t halfPixel(uint64_t pixel,const uint8_t *table) {
++    const uint16_t red=uint16_t(pixel),green=uint16_t(pixel>>16),blue=uint16_t(pixel>>32);
++    const uint32_t r=(red&0x8000)?0:table[red],g=(green&0x8000)?0:table[green],b=(blue&0x8000)?0:table[blue];
++    return 0xff000000u|(r<<16)|(g<<8)|b;
++}
++
+ static bool convertHalfRows(volatile void *dst,uint64_t dstLength,uint64_t dstStride,const void *src,uint64_t srcLength,uint64_t srcStride,
+                             uint32_t width,uint32_t height) {
+     const uint8_t *table=halfTable();
+@@ -163,11 +176,29 @@
+     for(uint32_t y=0;y<height;++y) {
+         const uint64_t *in=reinterpret_cast<const uint64_t *>(static_cast<const uint8_t *>(src)+srcStride*y);
+         volatile uint32_t *out=reinterpret_cast<volatile uint32_t *>(static_cast<volatile uint8_t *>(dst)+dstStride*y);
+-        for(uint32_t x=0;x<width;++x) {
+-            const uint64_t p=in[x];
+-            const uint32_t r=uint32_t(p)&0xffff,g=uint32_t(p>>16)&0xffff,b=uint32_t(p>>32)&0xffff;
+-            const uint32_t rv=(r&0x8000)?0:table[r],gv=(g&0x8000)?0:table[g],bv=(b&0x8000)?0:table[b];
+-            out[x]=0xff000000u|(rv<<16)|(gv<<8)|bv;
++        for(uint32_t x=0;x<width;++x)out[x]=halfPixel(in[x],table);
++    }
++    return true;
++}
++
++template <typename Pixel,typename Convert>
++static bool rotatePanel(uint32_t *out,const void *source,uint64_t length,uint64_t stride,Convert convert) {
++    using namespace PongMacDisplayMode;
++    if(!out || !source || (stride&(sizeof(Pixel)-1)) || stride<uint64_t(Height)*sizeof(Pixel) ||
++       stride>length/Width)return false;
++    constexpr uint32_t tile=16;
++    uint32_t block[tile][tile];
++    for(uint32_t startY=0;startY<Height;startY+=tile) {
++        const uint32_t rows=Height-startY<tile?Height-startY:tile;
++        for(uint32_t startX=0;startX<Width;startX+=tile) {
++            const uint32_t columns=Width-startX<tile?Width-startX:tile;
++            for(uint32_t x=0;x<columns;++x) {
++                const auto *row=reinterpret_cast<const Pixel *>(static_cast<const uint8_t *>(source)+
++                    stride*(Width-1-startX-x));
++                for(uint32_t y=0;y<rows;++y)block[y][x]=convert(row[startY+y]);
++            }
++            for(uint32_t y=0;y<rows;++y)
++                memcpy(out+(startY+y)*Width+startX,block[y],columns*sizeof(uint32_t));
+         }
+     }
+     return true;
+@@ -194,9 +225,6 @@
+ static constexpr unsigned kIOAVElementID=16,kIOAVElementScore=24;
+ static constexpr uint64_t kDisplayColorID=100,kDisplayTimingID=1000;
+ #endif
+-class NativeLegacyDisplay;
+-static NativeLegacyDisplay *gDirectDisplay=nullptr;
+-extern "C" void native_legacy_direct_snapshot(void);
+ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     OSDeclareDefaultStructors(NativeLegacyDisplay)
+     IOMemoryMap *bootMapping=nullptr;
+@@ -226,12 +254,9 @@
+             OSObject *surface=nullptr;
+             if(request)memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));
+             IOMemoryDescriptor *memory=surface?native_legacy_surface_descriptor(surface):nullptr;
+-            uint64_t physical=0;
+-            // Validation precedes prepare(). Only a retained direct slot owns wired pages.
+-            for(const auto &wired:directSlots)if(wired.surface==surface && wired.memory==memory){physical=wired.physical;break;}
+-            gpuTraceEvent(GpuTraceDisplay,0,traceId(request),event,uint64_t(uintptr_t(request)),uint64_t(uintptr_t(surface)),physical,
+-                          slot,shownSlot,pendingSlot,validatedCount());
+-            if(surface && (event==1 || event==4))gpuTraceEvent(GpuTraceDisplaySurface,0,traceId(request),physical,native_legacy_surface_width(surface),
++            gpuTraceEvent(GpuTraceDisplay,0,traceId(request),event,uint64_t(uintptr_t(request)),uint64_t(uintptr_t(surface)),0,
++                          slot,-1,-1,validatedCount());
++            if(surface && (event==1 || event==4))gpuTraceEvent(GpuTraceDisplaySurface,0,traceId(request),0,native_legacy_surface_width(surface),
+                 native_legacy_surface_height(surface),native_legacy_surface_stride(surface),native_legacy_surface_format(surface),
+                 native_legacy_surface_allocation(surface),memory?memory->getLength():0);
+         }
+@@ -289,25 +314,16 @@
+     uint64_t vsyncInterval=0,vsyncNext=0;
+     unsigned vsyncHz=0;
+     bool vsyncArmed=false;
+-    // Direct scanout state, used on the work loop only. DPU 9.2 inside the MDP block (0xae01000): VIG 0 and 1 at 0x4000 and 0x6000 (source
+-    // address 0 at +0x14, stride 0 at +0x24; VIG 1 takes the right half through its own source x), CTL 0 at 0x15000 (flush at +0x18, VIG 0
+-    // and 1 are bits 0 and 1). i562: a flush of the two pipes latched within 5.4 ms with no start (the panel refreshes by itself).
+-    struct DirectSlot {OSObject *surface;IOMemoryDescriptor *memory;uint32_t iova;uint64_t used,physical;};
+-    static constexpr unsigned kDirectSlots=4;
+-    DirectSlot directSlots[kDirectSlots]={};
+-    uint64_t *directPages=nullptr;
+     IOTimerEventSource *latchTimer=nullptr;
+     const OriginalLegacySwapRequest *latchRequest=nullptr;
+-    uint64_t latchStart=0,latchBytes=0,directClock=0;
+-    int shownSlot=-1,pendingSlot=-1;
+-    uint32_t shownStride=0;
++    uint64_t latchStart=0,latchBytes=0;
+     // Keep the first successful fence snapshot for this request across pending and busy polls.
+     const OriginalLegacySwapRequest *fenceFor=nullptr;
+     uint32_t fenceTarget=0;
+     uint64_t fenceSince=0;
+     bool fenceCaptured=false,fenceSlow=false;
+     IOTimerEventSource *fenceTimer=nullptr;
+-    bool directOn=false,directBoot=true;
++    bool dpuReady=false,directOn=false;
+     bool directFailed=false;
+     void startFenceTimer() {
+         if(!primary || !bootMapping || fenceTimer)return;
+@@ -319,80 +335,56 @@
+         fenceTimer=timer;
+     }
+     void startDirect() {
+-        unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
+-        PE_Video video={};
+-        if(mode!=2 || !primary || !fenceTimer || PE_current_console(&video) || !pong_macos_dpu_prepare(&video))return;
+-        directPages=static_cast<uint64_t *>(IOMallocData(8192*sizeof(uint64_t)));
++        if(!dpuReady)return;
+         IOWorkLoop *loop=getWorkLoop();
+         latchTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::latchFired):nullptr;
+-        if(!directPages || !latchTimer || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {
++        if(!fenceTimer || !latchTimer || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {
+             OSSafeReleaseNULL(latchTimer);
+-            if(directPages){IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;}
++            directFailed=true;
+             IOLog("Pong DPU SKIP: display workloop resources unavailable\n");
+             return;
+         }
+-        directOn=true;gDirectDisplay=this;
++        directOn=true;
+     }
+-    // The diagnostic screenshot reads the boot memory, which the display no longer scans: draw the surface on screen into it (rows of the
+-    // visible width) so the picture shows what the panel shows.
+-    friend void native_legacy_direct_snapshot(void);
+-    void snapshot() {
+-        if(!directOn || directBoot || shownSlot<0 || !bootMapping || !shownStride)return;
+-        IOMemoryDescriptor *source=directSlots[shownSlot].memory;
+-        PE_Video video={};uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+-        if(!source || PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() || video.v_width!=width || video.v_height!=height)return;
+-        uint8_t *out=reinterpret_cast<uint8_t *>(bootMapping->getVirtualAddress());
+-        for(uint32_t y=0;y<height && uint64_t(y+1)*video.v_rowBytes<=bootMapping->getLength();++y)
+-            if(source->readBytes(uint64_t(y)*shownStride,out+uint64_t(y)*video.v_rowBytes,uint64_t(width)*4)!=uint64_t(width)*4)return;
+-    }
+-    bool flip(uint32_t iova,uint32_t stride) {
+-        if(!pong_macos_dpu_submit(iova,stride))return false;
+-        shownStride=stride;return true;
+-    }
+-    void beginDpuLatch(const OriginalLegacySwapRequest *request,int slot,uint64_t bytes) {
+-        pendingSlot=slot;latchRequest=request;latchBytes=bytes;transferred=true;
++    void beginDpuLatch(const OriginalLegacySwapRequest *request,uint64_t bytes) {
++        latchRequest=request;latchBytes=bytes;transferred=true;
+         latchStart=mach_absolute_time();latchTimer->setTimeoutUS(500);
+     }
+-    bool submitCopiedFrame(const OriginalLegacySwapRequest *request,const PE_Video &video,uint64_t bytes) {
+-        if(!directOn)return false;
+-        if(!flip(uint32_t(video.v_baseAddr),uint32_t(video.v_rowBytes))) {
++    bool presentPanel(const OriginalLegacySwapRequest *request,const void *source,uint64_t sourceLength,
++                      uint64_t sourceStride,bool half) {
++        using namespace PongMacDisplayMode;
++        constexpr uint64_t length=uint64_t(Pitch)*Height;
++        auto *pixels=static_cast<uint32_t *>(pong_macos_dpu_back_buffer());
++        if(!pixels || !native_legacy_prepare_scanout()) {
+             native_legacy_transfer_observed(kIOReturnNotReady,request,0);
+-            return true;
++            return false;
+         }
+-        beginDpuLatch(request,-1,bytes);
++        const uint64_t start=mach_absolute_time();
++        bool converted=false;
++        if(!source) {
++            converted=native_legacy_fill_pixels(pixels,length,Pitch,Width,Height,0xff000000u);
++        } else if(!pong_macos_display_landscape()) {
++            converted=half?convertHalfRows(pixels,length,Pitch,source,sourceLength,sourceStride,Width,Height):
++                native_legacy_copy_pixels(pixels,length,Pitch,source,sourceLength,sourceStride,Width,Height);
++        } else if(half) {
++            const uint8_t *table=halfTable();
++            converted=table && rotatePanel<uint64_t>(pixels,source,sourceLength,sourceStride,
++                [table](uint64_t pixel){return halfPixel(pixel,table);});
++        } else {
++            converted=rotatePanel<uint32_t>(pixels,source,sourceLength,sourceStride,
++                [](uint32_t pixel){return pixel|0xff000000u;});
++        }
++        if(!converted || !pong_macos_dpu_present_buffer(pixels)) {
++            native_legacy_transfer_observed(converted?kIOReturnNotReady:kIOReturnBadArgument,request,0);
++            return false;
++        }
++        native_legacy_copy_timing_observed(mach_absolute_time()-start,length);
++        native_legacy_swap_stage(1);
++        countFormat(half?9:8);
++        stat(9);note(4,-1,request);noteFlipDelay(request);
++        beginDpuLatch(request,length);
+         return true;
+     }
+-    // The slot that holds this surface, mapping it into a free one (never the one on screen or the one waiting to latch) the first time.
+-    int directSlot(OSObject *surface,IOMemoryDescriptor *memory) {
+-        ++directClock;
+-        int pick=-1;
+-        for(unsigned k=0;k<kDirectSlots;++k)if(directSlots[k].surface==surface && directSlots[k].memory==memory){directSlots[k].used=directClock;return int(k);}
+-        for(unsigned k=0;k<kDirectSlots;++k) {
+-            if(int(k)==shownSlot || int(k)==pendingSlot)continue;
+-            if(pick<0 || !directSlots[k].surface || (directSlots[pick].surface && directSlots[k].used<directSlots[pick].used))pick=int(k);
+-        }
+-        if(pick<0)return -1;
+-        DirectSlot &slot=directSlots[pick];
+-        if(slot.surface) {
+-            slot.memory->complete();OSSafeReleaseNULL(slot.memory);OSSafeReleaseNULL(slot.surface);
+-            native_legacy_direct[6]=native_legacy_direct[6]+1;
+-        }
+-        if(memory->getLength()>8192ull*4096 || memory->prepare()!=kIOReturnSuccess){native_legacy_direct[2]=native_legacy_direct[2]+1;return -1;}
+-        unsigned count=0;bool ok=true;
+-        for(IOByteCount offset=0;offset<memory->getLength() && ok;) {
+-            IOByteCount length=0;
+-            const addr64_t pa=memory->getPhysicalSegment(offset,&length,kIOMemoryMapperNone);
+-            if(!pa || (pa&0xfff) || !length){ok=false;break;}
+-            for(IOByteCount at=0;at<length && offset+at<memory->getLength();at+=4096)directPages[count++]=pa+at;
+-            offset+=length;
+-        }
+-        const uint32_t iova=ok?pong_macos_dpu_map(unsigned(pick),directPages,count):0;
+-        if(!iova){memory->complete();native_legacy_direct[2]=native_legacy_direct[2]+1;return -1;}
+-        surface->retain();memory->retain();
+-        slot={surface,memory,iova,directClock,directPages[0]};
+-        native_legacy_direct[1]=native_legacy_direct[1]+1;
+-        return pick;
+-    }
+     // A provider's failed query is not completion. Poll without blocking the display work loop;
+     // a slow GPU leaves the previous frame on screen until completion or family cancellation.
+     bool traceGpuComplete=false;
+@@ -447,8 +439,7 @@
+         const uint32_t us=uint32_t(ns/1000);
+         if(us>native_legacy_direct[4])native_legacy_direct[4]=us;
+         native_legacy_direct[5]=native_legacy_direct[5]+us;
+-        shownSlot=pendingSlot;pendingSlot=-1;directBoot=shownSlot<0;
+-        stat(10);note(5,shownSlot,latchRequest);
++        stat(10);note(5,-1,latchRequest);
+         const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
+         if(latchBytes)native_legacy_transfer_observed(kIOReturnSuccess,request,latchBytes);
+         latchBytes=0;
+@@ -511,8 +502,8 @@
+     void stop(IOService *provider) override {
+         stopVsync();
+         transferred=false;for(auto &entry: validated)entry=nullptr;gpuRequest=nullptr;gpuRetired=false;
+-        if(latchRequest || !directBoot)directFailed=true;
+-        latchRequest=nullptr;pendingSlot=-1;
++        if(directOn)directFailed=true;
++        latchRequest=nullptr;
+         if(fenceTimer){fenceTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceTimer);OSSafeReleaseNULL(fenceTimer);}
+         if(latchTimer){latchTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(latchTimer);OSSafeReleaseNULL(latchTimer);}
+         directOn=false;
+@@ -640,6 +631,10 @@
+         OSObject *surface=nullptr;
+         memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));
+         if(!surface) {
++            if(directOn) {
++                presentPanel(request,nullptr,0,0,false);
++                return;
++            }
+             // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
+             PE_Video blank={};
+             uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
+@@ -659,7 +654,6 @@
+             native_legacy_frame_observed(1,0,0,0,0,0);
+             stat(8);note(8,-1,request);
+             {const uint32_t colors[4]={0xff000000U,0,0,0};const uint64_t counts[4]={(uint64_t)bw*bh,0,0,0};native_legacy_frame_colors_observed(colors,counts,0);}
+-            if(submitCopiedFrame(request,blank,blankLength))return;
+             transferred=true;
+             native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);
+             finishTransfer(request);
+@@ -679,9 +673,9 @@
+                native_legacy_surface_bounds(width,height,sourceStride,allocation,memory->getLength())) ||
+            native_legacy_surface_width(surface)<width || native_legacy_surface_height(surface)<height ||
+            !nativeScanoutFormat(native_legacy_surface_format(surface),native_legacy_surface_planes(surface)) ||
+-           PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
+-           video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||
+-           !native_legacy_surface_bounds(width,height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())) {
++           (!directOn && (PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
++               video.v_width!=width || video.v_height!=height || video.v_depth!=32 || video.v_rotate ||
++               !native_legacy_surface_bounds(width,height,video.v_rowBytes,bootMapping->getLength(),bootMapping->getLength())))) {
+             native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
+         }
+         if(pong_mac_adreno_fence_required()) {
+@@ -693,7 +687,7 @@
+         }
+         // The diagnostic renderer repaints the page over the scanout until it is told the system owns the display; the GPU path needs that as much
+         // as the CPU copy (int-093: accepted swaps were GPU-copied under a page that kept drawing).
+-        if(!gpuBypass) {
++        if(!directOn && !gpuBypass) {
+             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+         }
+         noteSurface(surface,memory);
+@@ -711,21 +705,8 @@
+                 }
+             }
+         }
+-        if(directOn && !half && !gpuBypass && latchRequest)stat(5);
+-        if(directOn && native_legacy_surface_format(surface)==0x42475241 && !gpuBypass && !latchRequest) {
+-            const int slot=directSlot(surface,memory);
+-            if(slot>=0 && sourceStride<=0xffff && flip(directSlots[slot].iova,uint32_t(sourceStride))) {
+-                native_legacy_swap_stage(1);
+-                native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
+-                stat(9);note(4,slot,request);noteFlipDelay(request);
+-                shadowValid=false;
+-                beginDpuLatch(request,slot,0);
+-                return;
+-            }
+-            native_legacy_direct[7]=native_legacy_direct[7]+1;
+-        }
+         stat(7);note(7,-1,request);
+-        if(!sourceOffset && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
++        if(!directOn && !sourceOffset && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
+             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
+             native_legacy_swap_stage(1);countFormat(half?7:6);
+             shadowValid=false;gpuRequest=request;gpuTraceRequest=traceId(request);gpuLength=length;transferred=true;
+@@ -746,6 +727,12 @@
+             OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;
+         }
+         flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)source->getLength(),false);
++        if(directOn) {
++            presentPanel(request,reinterpret_cast<const void *>(source->getVirtualAddress()+sourceOffset),
++                         source->getLength()-sourceOffset,sourceStride,half);
++            source->release();
++            return;
++        }
+         if(half) {
+             if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+             uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
+@@ -757,7 +744,6 @@
+             __asm__ volatile("dsb sy" ::: "memory");
+             {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}
+             shadowValid=false;OSSafeReleaseNULL(source);countFormat(9);
+-            if(submitCopiedFrame(request,video,length))return;
+             transferred=true;
+             native_legacy_transfer_observed(kIOReturnSuccess,request,length);
+             finishTransfer(request);
+@@ -800,7 +786,6 @@
+         __asm__ volatile("dsb sy" ::: "memory");
+         {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,stored);}
+         OSSafeReleaseNULL(source);countFormat(8);
+-        if(submitCopiedFrame(request,video,length))return;
+         transferred=true;
+         native_legacy_transfer_observed(kIOReturnSuccess,request,length);
+         finishTransfer(request);
+@@ -1035,16 +1020,29 @@
+         bool valid=mapping->getVirtualAddress() && mapping->getPhysicalAddress()==video.v_baseAddr &&
+                    mapping->getLength()==video.v_rowBytes*video.v_height;
+         if(valid) {
+-            installBootDimensions((uint32_t)video.v_width,(uint32_t)video.v_height);
++            unsigned mode=0,portrait=0;
++            PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
++            PE_parse_boot_argn("pong-portrait",&portrait,sizeof(portrait));
++            dpuReady=mode==2 && video.v_display==1 && pong_macos_dpu_prepare(&video);
++            const bool landscape=dpuReady && portrait!=1;
++            const uint32_t activeWidth=uint32_t(landscape?video.v_height:video.v_width);
++            const uint32_t activeHeight=uint32_t(landscape?video.v_width:video.v_height);
++            installBootDimensions(activeWidth,activeHeight);
+             uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
+-            valid=width==video.v_width && height==video.v_height;
++            valid=width==activeWidth && height==activeHeight;
+             if(valid) {
+                 OSSafeReleaseNULL(bootMapping);bootMapping=mapping;mapping=nullptr;primary=video.v_display==1;
+-                valid=native_legacy_gop_mapping_observed(this,bootMapping,width,height);
++                valid=native_legacy_gop_mapping_observed(this,bootMapping,uint32_t(video.v_width),uint32_t(video.v_height));
+ #if defined(NATIVE_LEGACY_DEFAULT_SURFACE) && NATIVE_LEGACY_DEFAULT_SURFACE
+                 // The family calls its void slot 316 after startHardware. Our backend supplies the client's default surface.
+                 if(valid)valid=installDefaultSurface(width,height);
+ #endif
++                if(valid) {
++                    __atomic_store_n(&pongLandscape,landscape,__ATOMIC_RELEASE);
++                    IOLog("Pong GOP mode: desktop=%ux%u @ %uHz, panel=%ux%u pitch=%u, rotation=%u\n",
++                          width,height,native_legacy_refresh_hz(),uint32_t(video.v_width),uint32_t(video.v_height),
++                          uint32_t(video.v_rowBytes),landscape?90:0);
++                }
+ #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+                 if(valid && !publishDisplayAttributes(width,height))IOLog("NativeLegacyDisplay: display attributes not published\n");
+                 if(valid)publishDisplayContainer(width,height);
+@@ -1073,17 +1071,15 @@
+     }
+     // The display as macOS reads it: one timing element and one color element, the display attributes, the transport and the
+     // source and scaling limits, as the virtual-machine display (AppleParavirtDisplay) publishes them for its single mode.
+-    // What is measured: the active size is the GOP mode this backend scans out, the refresh rate is the rate of its own refresh
+-    // tick (vsync=, 60 by default). What is derived: the blanking, from the CVT reduced-blanking rule for that size (a GOP display
+-    // has no timing generator), and the pixel clock from it. The color element is 8-bit RGB SDR with sRGB chromaticities. The
+-    // physical size comes only from the provider's dot pitch; without one it is left out, as no panel size is known here.
+     bool publishDisplayAttributes(uint32_t width,uint32_t height) {
+-        unsigned hz=60;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=60;
++        const unsigned hz=native_legacy_refresh_hz();
++        PongMacDisplayMode::Axis horizontal={},vertical={};
++        PongMacDisplayMode::timing(width,height,pong_macos_display_landscape(),horizontal,vertical);
+         uint8_t timingData[80]={};
+-        uint32_t hTotal=width+160,vTotal=height+23;
++        const uint32_t hTotal=horizontal.total(),vTotal=vertical.total();
+         auto word=[&](unsigned offset,uint32_t value){memcpy(timingData+offset,&value,4);};
+-        word(4,hTotal);word(8,width);word(12,32);word(16,80);word(20,48);word(28,1);
+-        word(36,vTotal);word(40,height);word(44,6);word(48,14);word(52,3);word(56,hz<<16);
++        word(4,hTotal);word(8,width);word(12,horizontal.sync);word(16,horizontal.back);word(20,horizontal.front);word(28,1);
++        word(36,vTotal);word(40,height);word(44,vertical.sync);word(48,vertical.back);word(52,vertical.front);word(56,hz<<16);
+         word(68,(uint32_t)((uint64_t)hTotal*vTotal*hz));
+         OSObject *timing=native_legacy_ioav_timing(timingData,2,4);
+         OSObject *color=native_legacy_ioav_color(2,8,0,0,0,16,false,nullptr,nullptr,nullptr,nullptr);
+@@ -1175,17 +1171,20 @@
+         static const uint8_t srgb[10]={0xee,0x91,0xa3,0x54,0x4c,0x99,0x26,0x0f,0x50,0x54};
+         memcpy(edid+25,srgb,10);
+         for(unsigned i=38;i<54;++i)edid[i]=0x01;   // no standard timings
+-        // Detailed timing: the derived reduced-blanking timing of publishDisplayAttributes (blanking 160 x 23, sync 32 x 6, front 48 x 3).
+-        unsigned hz=60;PE_parse_boot_argn("vsync",&hz,sizeof(hz));if(!hz || hz>240)hz=60;
+-        const uint32_t hBlank=160,vBlank=23,hFront=48,hSync=32,vFront=3,vSync=6;
++        const unsigned hz=native_legacy_refresh_hz();
++        PongMacDisplayMode::Axis horizontal={},vertical={};
++        PongMacDisplayMode::timing(width,height,pong_macos_display_landscape(),horizontal,vertical);
++        const uint32_t hBlank=horizontal.blank(),vBlank=vertical.blank();
++        const uint32_t hFront=horizontal.front,hSync=horizontal.sync,vFront=vertical.front,vSync=vertical.sync;
+         uint64_t clock=(uint64_t)(width+hBlank)*(height+vBlank)*hz/10000;if(clock>0xffff)clock=0xffff;
+         uint8_t *d=edid+54;
+         d[0]=(uint8_t)clock;d[1]=(uint8_t)(clock>>8);
+         d[2]=(uint8_t)width;d[3]=(uint8_t)hBlank;d[4]=(uint8_t)(((width>>8)&0xf)<<4|((hBlank>>8)&0xf));
+         d[5]=(uint8_t)height;d[6]=(uint8_t)vBlank;d[7]=(uint8_t)(((height>>8)&0xf)<<4|((vBlank>>8)&0xf));
+-        d[8]=(uint8_t)hFront;d[9]=(uint8_t)hSync;d[10]=(uint8_t)((vFront&0xf)<<4|(vSync&0xf));d[11]=0;
++        d[8]=(uint8_t)hFront;d[9]=(uint8_t)hSync;d[10]=(uint8_t)((vFront&0xf)<<4|(vSync&0xf));
++        d[11]=(uint8_t)(((hFront>>8)&3)<<6|((hSync>>8)&3)<<4|((vFront>>4)&3)<<2|((vSync>>4)&3));
+         d[12]=(uint8_t)widthMm;d[13]=(uint8_t)heightMm;d[14]=(uint8_t)(((widthMm>>8)&0xf)<<4|((heightMm>>8)&0xf));
+-        d[17]=0x1a;                            // digital separate sync, h- v+ (CVT reduced blanking)
++        d[17]=0x1a;                            // digital separate sync, h- v+
+         static const uint8_t name[18]={0,0,0,0xfc,0,'U','n','i','X','N','U','\n',' ',' ',' ',' ',' ',' '};
+         memcpy(edid+72,name,18);
+         for(unsigned at=90;at<126;at+=18)edid[at+3]=0x10;   // dummy descriptors
+@@ -1239,7 +1238,7 @@
+     }
+     // Family slots whose IOMobileFramebufferLegacy code answers kIOReturnUnsupported and that macOS's display clients call to bring
+     // the display up, implemented as the virtual-machine display does. The mode is the one color and timing element published
+-    // above; the active size stays the GOP mode the backend scans out.
++    // above.
+     uint32_t colorRemapMode=6;   // what the family's get_color_remap_mode answers before any change
+     IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {
+         if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID)return kIOReturnBadArgument;
+@@ -1260,6 +1259,5 @@
+ #undef LEAF
+ };
+ OSDefineMetaClassAndStructors(NativeLegacyDisplay,IOMobileFramebufferLegacy)
+-extern "C" void native_legacy_direct_snapshot(void) {if(gDirectDisplay)gDirectDisplay->snapshot();}
+ IOService *native_legacy_display_allocate(void) {return new NativeLegacyDisplay;}
+ extern "C" void native_legacy_gpu_complete(void *display,int status) {if(display)static_cast<NativeLegacyDisplay *>(display)->gpuComplete(status);}

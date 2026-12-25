@@ -1,0 +1,155 @@
+diff --git a/osfmk/arm64/pong_boot_log.h b/osfmk/arm64/pong_boot_log.h
+--- a/osfmk/arm64/pong_boot_log.h
++++ b/osfmk/arm64/pong_boot_log.h
+@@ -12,4 +12,7 @@
+ void pong_boot_panic(const char *, va_list *);
+ bool pong_boot_panic_recorded(void);
+ void pong_panic_recover(void);
++bool pong_serial_reboot_ready(void);
++int pong_serial_reboot(unsigned int destination);
++void pong_serial_reset(unsigned int destination);
+ #else
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -694,6 +694,19 @@
+ 	pong_console_schedule();
+ }
+ 
++static void
++pong_recovery_psci_reset(void)
++{
++	__asm__ volatile("dsb sy" ::: "memory");
++	register uint64_t reset_function __asm__("x0") = 0x84000009;
++	register uint64_t argument_one __asm__("x1") = 0;
++	register uint64_t argument_two __asm__("x2") = 0;
++	register uint64_t argument_three __asm__("x3") = 0;
++	__asm__ volatile("smc #0" : "+r"(reset_function), "+r"(argument_one), "+r"(argument_two),
++	    "+r"(argument_three) :: "memory", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
++	    "x12", "x13", "x14", "x15", "x16", "x17");
++}
++
+ void
+ pong_panic_recover(void)
+ {
+@@ -723,15 +736,45 @@
+ 	}
+ 
+ 	pong_boot_append("PONG rec: ", "PSCI reset requested", 4096 - 12);
+-	__asm__ volatile("dsb sy" ::: "memory");
+-	register uint64_t reset_function __asm__("x0") = 0x84000009;
+-	register uint64_t argument_one __asm__("x1") = 0;
+-	register uint64_t argument_two __asm__("x2") = 0;
+-	register uint64_t argument_three __asm__("x3") = 0;
+-	__asm__ volatile("smc #0" : "+r"(reset_function), "+r"(argument_one), "+r"(argument_two),
+-	    "+r"(argument_three) :: "memory", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+-	    "x12", "x13", "x14", "x15", "x16", "x17");
++	pong_recovery_psci_reset();
+ 	pong_boot_append("PONG rec: ", "PSCI reset returned", 4096 - 12);
+ }
++
++bool
++pong_serial_reboot_ready(void)
++{
++	return __atomic_load_n(&pong_recovery_imem, __ATOMIC_ACQUIRE) != NULL;
++}
++
++void
++pong_serial_reset(unsigned int destination)
++{
++	volatile uint32_t *imem = __atomic_load_n(&pong_recovery_imem, __ATOMIC_ACQUIRE);
++	uint8_t old_cell, seen;
++	if (!imem || !pong_recovery_read_cell(&old_cell)) {
++		pong_boot_checkpoint("serial reboot: SDAM unavailable");
++		return;
++	}
++
++	const uint32_t old_imem = pong_recovery_read(imem, 0);
++	const uint32_t mode = destination == 1 ? PONG_IMEM_REASON_RECOVERY : 0x77665500;
++	const uint8_t cell = (old_cell & 1) | (destination << 1);
++	pong_recovery_write(pong_recovery_channel, 0x10, cell);
++	pong_recovery_write(pong_recovery_channel, 0, PONG_SPMI_REBOOT_CELL << 4);
++	if (pong_recovery_wait(pong_recovery_channel) && pong_recovery_read_cell(&seen) && seen == cell) {
++		pong_recovery_write(imem, 0, mode);
++		if (pong_recovery_read(imem, 0) == mode) {
++			pong_boot_checkpoint(destination == 1 ? "serial reboot: REC after sync" :
++			    "serial reboot: Fastboot after sync");
++			(void)pong_recovery_save_console(256 * 1024);
++			pong_recovery_psci_reset();
++		}
++	}
++	pong_recovery_write(pong_recovery_channel, 0x10, old_cell);
++	pong_recovery_write(pong_recovery_channel, 0, PONG_SPMI_REBOOT_CELL << 4);
++	(void)pong_recovery_wait(pong_recovery_channel);
++	pong_recovery_write(imem, 0, old_imem);
++	pong_boot_checkpoint("serial reboot: reset failed");
++}
+ #endif
+ 
+diff --git a/bsd/kern/kern_shutdown.c b/bsd/kern/kern_shutdown.c
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -194,8 +194,14 @@
+ extern int vm_swapfile_gc_thread_running;
+ extern uint32_t cl_sparse_push_error;
+ 
++#if defined(ARM64_BOARD_CONFIG_PONG) && !CONFIG_SPTM
++extern bool pong_serial_reboot_ready(void);
++extern void pong_serial_reset(unsigned int destination);
++int pong_serial_reboot(unsigned int destination);
++#endif
++
+-int
+-reboot_kernel(int howto, char *message)
++static int
++reboot_kernel_with_target(int howto, char *message, unsigned int serial_destination)
+ {
+ 	int hostboot_option = 0;
+ 	uint64_t startTime;
+@@ -222,7 +228,7 @@
+ 	}
+ 
+ 	if (!OSCompareAndSwap(0, 1, &system_inshutdown)) {
+-		if ((howto & RB_QUICK) == RB_QUICK) {
++		if ((howto & RB_QUICK) == RB_QUICK && !serial_destination) {
+ 			goto force_reboot;
+ 		}
+ 		return EBUSY;
+@@ -373,6 +379,13 @@
+ 		return EBUSY;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_PONG) && !CONFIG_SPTM
++	if (serial_destination) {
++		pong_serial_reset(serial_destination);
++		return EIO;
++	}
++#endif
++
+ 	if (howto & RB_HALT) {
+ 		hostboot_option = HOST_REBOOT_HALT;
+ 	}
+@@ -388,6 +401,23 @@
+ 	return 0;
+ }
+ 
++int
++reboot_kernel(int howto, char *message)
++{
++	return reboot_kernel_with_target(howto, message, 0);
++}
++
++#if defined(ARM64_BOARD_CONFIG_PONG) && !CONFIG_SPTM
++int
++pong_serial_reboot(unsigned int destination)
++{
++	if (destination < 1 || destination > 2 || !pong_serial_reboot_ready()) {
++		return EINVAL;
++	}
++	return reboot_kernel_with_target(RB_QUICK, NULL, destination);
++}
++#endif
++
+ static int
+ sd_openlog(vfs_context_t ctx)
+ {

@@ -1,0 +1,50 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9742,6 +9742,47 @@
+ 	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same, native_gpu_addon_failed, native_gpu_addon_error,
+ 	    native_gpu_addon_stage, native_gpu_addon_status, native_gpu_bundle_protected, native_gpu_bundle_protect_error);
+ #if defined(ARM64_BOARD_CONFIG_PONG)
++	if (native_gpu_addon_stage == 5 && !native_gpu_addon_status &&
++	    native_gpu_addon_files > 0 && !native_gpu_addon_error && !native_gpu_addon_failed &&
++	    native_gpu_addon_written + native_gpu_addon_same == native_gpu_addon_files) {
++		static const char *const stale_files[] = {
++		    "/Library/GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib",
++		    "/Library/GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetalRenderStageWorker",
++		    "/Library/GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/PongMetalBridge.dylib",
++		    "/Library/GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/PongAdrenoMetal",
++		    "/Library/GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/PongAdrenoMetal.primelist",
++		    "/Library/GPUBundles/NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib",
++		    "/Library/GPUBundles/NativeAdrenoMetal.bundle/PongMetalBridge.dylib",
++		    "/Library/GPUBundles/NativeAdrenoMetal.bundle/PongAdrenoMetal",
++		    "/Library/GPUBundles/NativeAdrenoMetal.bundle/PongAdrenoMetal.primelist",
++		    "/Library/GPUBundles/PongAdrenoMetal.bundle/libvulkan_freedreno.dylib",
++		    "/Library/GPUBundles/PongAdrenoMetal.bundle/PongMetalBridge.dylib",
++		    "/Library/GPUBundles/PongAdrenoMetal.bundle/PongAdrenoMetal",
++		    "/Library/GPUBundles/PongAdrenoMetal.bundle/PongAdrenoMetal.primelist",
++		    "/Library/GPUBundles/PongAdrenoMetal.bundle/Info.plist",
++		    "/Library/GPUBundles/PongAdrenoMetal.clients",
++		    "/Library/GPUBundles/PongAdrenoMetal.publish",
++		};
++		int removed = 0;
++		for (size_t i = 0; i < sizeof(stale_files) / sizeof(stale_files[0]); ++i) {
++			struct unlink_args ureq = {.path = scratch + 0xc00};
++			int32_t ures = 0;
++			if (!copyout(stale_files[i], ureq.path, strlen(stale_files[i]) + 1) &&
++			    !unlink(p, &ureq, &ures)) {
++				removed++;
++			}
++		}
++		static const char old_bundle_dir[] = "/Library/GPUBundles/PongAdrenoMetal.bundle";
++		struct rmdir_args dreq = {.path = scratch + 0xc00};
++		int32_t dres = 0;
++		if (!copyout(old_bundle_dir, dreq.path, sizeof(old_bundle_dir)) &&
++		    !rmdir(p, &dreq, &dres)) {
++			removed++;
++		}
++		if (removed) {
++			printf("owner Data: removed %d stale legacy GPU plugin entries\n", removed);
++		}
++	}
+ 	extern void pong_macos_metal_bundle_ready(void) __attribute__((weak_import));
+ 	if (&pong_macos_metal_bundle_ready && native_gpu_addon_stage == 5 && !native_gpu_addon_status &&
+ 	    native_gpu_addon_files > 0 && !native_gpu_addon_error && !native_gpu_addon_failed &&

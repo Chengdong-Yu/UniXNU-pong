@@ -1,0 +1,135 @@
+diff --git a/osfmk/arm64/pong_ramoops_console.h b/osfmk/arm64/pong_ramoops_console.h
+--- a/osfmk/arm64/pong_ramoops_console.h
++++ b/osfmk/arm64/pong_ramoops_console.h
+@@ -3,6 +3,7 @@
+  * the framebuffer, scheduler state, IOKit, or storage. */
+ #include <arm/caches_internal.h>
+ #include <machine/machine_routines.h>
++#include <kern/debug.h>
+ 
+ #define PONG_RAMOOPS_PHYS_BASE 0x85200000ULL
+ #define PONG_RAMOOPS_CONSOLE_BYTES 0x00200000U
+@@ -21,7 +22,9 @@
+ static uint32_t pong_ramoops_start;
+ static uint32_t pong_ramoops_size;
+ static volatile uint32_t pong_ramoops_busy;
++static volatile uint32_t pong_ramoops_panic_busy;
+ static volatile uint32_t pong_diagnostic_busy;
++static volatile uint32_t pong_diagnostic_panic_busy;
+ static uint32_t pong_diagnostic_size;
+ 
+ /* The second 2 MiB is Pong DT's pmsg zone. Keep a separate bounded record
+@@ -34,10 +37,20 @@
+ void
+ pong_ramoops_diagnostic_write(const char *text, int length)
+ {
+-	if (!text || length <= 0 || length > 2048 || !pong_ramoops_base ||
+-	    __atomic_exchange_n(&pong_diagnostic_busy, 1, __ATOMIC_ACQUIRE)) return;
++	const bool in_debugger = (kernel_debugger_entry_count > 0 || !not_in_kdp);
++	if (!text || length <= 0 || length > 2048 || !pong_ramoops_base) return;
++	if (in_debugger) {
++		if (__atomic_exchange_n(&pong_diagnostic_panic_busy, 1, __ATOMIC_ACQUIRE)) return;
++	} else if (__atomic_exchange_n(&pong_diagnostic_busy, 1, __ATOMIC_ACQUIRE)) {
++		return;
++	}
+ 	vm_offset_t base = pong_ramoops_base + PONG_RAMOOPS_CONSOLE_BYTES;
+ 	struct pong_ramoops_header *header = (struct pong_ramoops_header *)(uintptr_t)base;
++	if (in_debugger && __atomic_load_n(&pong_diagnostic_busy, __ATOMIC_RELAXED)) {
++		uint32_t hsig = header->sig;
++		uint32_t hsize = header->size;
++		pong_diagnostic_size = (hsig == PONG_RAMOOPS_MAGIC && hsize <= PONG_RAMOOPS_DATA_BYTES) ? hsize : 0;
++	}
+ 	volatile uint8_t *data = (volatile uint8_t *)(uintptr_t)(base + PONG_RAMOOPS_HEADER_BYTES);
+ 	/* Append until full; preserve the first failures rather than overwrite them. */
+ 	uint32_t count = (uint32_t)length;
+@@ -54,19 +67,45 @@
+ 		CleanPoC_DcacheRegion_Force(base, PONG_RAMOOPS_HEADER_BYTES);
+ 		__asm__ volatile("dsb sy" ::: "memory");
+ 	}
+-	__atomic_store_n(&pong_diagnostic_busy, 0, __ATOMIC_RELEASE);
++	if (in_debugger) {
++		__atomic_store_n(&pong_diagnostic_busy, 0, __ATOMIC_RELEASE);
++		__atomic_store_n(&pong_diagnostic_panic_busy, 0, __ATOMIC_RELEASE);
++	} else {
++		__atomic_store_n(&pong_diagnostic_busy, 0, __ATOMIC_RELEASE);
++	}
+ }
+ 
+ void pong_ramoops_console_write(const char *, int);
+ void
+ pong_ramoops_console_write(const char *text, int length)
+ {
+-	if (!text || length <= 0 || !pong_ramoops_base ||
+-	    __atomic_exchange_n(&pong_ramoops_busy, 1, __ATOMIC_ACQUIRE)) {
++	const bool in_debugger = (kernel_debugger_entry_count > 0 || !not_in_kdp);
++	if (!text || length <= 0 || !pong_ramoops_base) {
++		return;
++	}
++	if (in_debugger) {
++		if (__atomic_exchange_n(&pong_ramoops_panic_busy, 1, __ATOMIC_ACQUIRE)) {
++			return;
++		}
++	} else if (__atomic_exchange_n(&pong_ramoops_busy, 1, __ATOMIC_ACQUIRE)) {
+ 		return;
+ 	}
+ 
+ 	const uint32_t capacity = PONG_RAMOOPS_DATA_BYTES;
++	struct pong_ramoops_header *header =
++	    (struct pong_ramoops_header *)(uintptr_t)pong_ramoops_base;
++	if (in_debugger && __atomic_load_n(&pong_ramoops_busy, __ATOMIC_RELAXED)) {
++		uint32_t hsig = header->sig;
++		uint32_t hstart = header->start;
++		uint32_t hsize = header->size;
++		if (hsig == PONG_RAMOOPS_MAGIC && hstart < capacity && hsize <= capacity) {
++			pong_ramoops_start = hstart;
++			pong_ramoops_size = hsize;
++		} else {
++			pong_ramoops_start = 0;
++			pong_ramoops_size = 0;
++		}
++	}
+ 	uint32_t old_size = pong_ramoops_size;
+ 	uint32_t write_at = old_size < capacity ?
+ 	    (pong_ramoops_start + old_size) % capacity : pong_ramoops_start;
+@@ -104,8 +143,6 @@
+ 	uint32_t new_size = total >= capacity ? capacity : (uint32_t)total;
+ 	uint32_t new_start = total > capacity ?
+ 	    (uint32_t)((pong_ramoops_start + total - capacity) % capacity) : pong_ramoops_start;
+-	struct pong_ramoops_header *header =
+-	    (struct pong_ramoops_header *)(uintptr_t)pong_ramoops_base;
+ 	header->start = new_start;
+ 	header->size = new_size;
+ 	__asm__ volatile("dsb sy" ::: "memory");
+@@ -113,7 +150,12 @@
+ 	__asm__ volatile("dsb sy" ::: "memory");
+ 	pong_ramoops_start = new_start;
+ 	pong_ramoops_size = new_size;
+-	__atomic_store_n(&pong_ramoops_busy, 0, __ATOMIC_RELEASE);
++	if (in_debugger) {
++		__atomic_store_n(&pong_ramoops_busy, 0, __ATOMIC_RELEASE);
++		__atomic_store_n(&pong_ramoops_panic_busy, 0, __ATOMIC_RELEASE);
++	} else {
++		__atomic_store_n(&pong_ramoops_busy, 0, __ATOMIC_RELEASE);
++	}
+ }
+ 
+ int
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -1259,7 +1259,14 @@
+ vcputc_options(char c, __unused bool poll)
+ {
+ 	if (gc_initialized && gc_enabled) {
+-		VCPUTC_LOCK_LOCK();
++		const bool in_debugger = (kernel_debugger_entry_count > 0 || !not_in_kdp);
++		if (in_debugger) {
++			if (!lck_ticket_lock_try(&vcputc_lock, &vconsole_lck_grp)) {
++				return;
++			}
++		} else {
++			VCPUTC_LOCK_LOCK();
++		}
+ 		if (gc_enabled) {
+ 			gc_hide_cursor(gc_x, gc_y);
+ 			gc_putchar(c);

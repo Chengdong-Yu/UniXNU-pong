@@ -1,0 +1,13 @@
+# 原生升级迁移与沙箱扩展输出
+
+185的真实SpringBoard主线程在35/180秒均同步等待BackBoard的shell签入/数据迁移。SystemAppMigrator每约45秒崩溃于IXOwnedDataPromise将扩展字符串转换为文件系统表示。
+
+读取同版22G100 libsystem_sandbox实际导出/指令：issue_file的公共实现分配未初始化2048字节buffer，通过Sandbox请求5返回token；调用成功即把buffer交给上层。现有development minisandbox对未实现请求无条件返回0，没有输出token，导致未初始化堆数据进入NSString。请求6则返回消费handle，请求7释放handle，当前也没有真实实现。
+
+本版修复该输出约定：请求5先校验/读取56字节用户结构，清空实际输出首字节，再返回ENOTSUP；6/7同样返回明确不支持。没有创建假的Apple token/lease，没有伪造迁移成功，没有修改原生Data迁移状态。已实现容器查询和其他既有development策略保持。
+
+构建和设备结果分别记录。下一次设备试验需确认迁移插件不再因坏字符串崩溃，并重新读取SpringBoard线程与实际迁移结果；GPU持续完成本身不证明已进入桌面。
+
+## 实机186
+
+实际串口命令已被接受，记录sync/reset后ADB确认REC，非用户手动切换。完整pstore无新的迁移wrapper SIGABRT；最新IPS仍是185历史文件。但186两分钟stackshot显示SystemAppMigrator等待系统应用降级/占位符的dispatch group，SpringBoard仍在BKS迁移签入等待。实际GPU持续完成，未捕获CP/SMMU故障。故ENOTSUP修复了无效输出和异常，不足以完成真实文件资源传递，不能宣布桌面启动。

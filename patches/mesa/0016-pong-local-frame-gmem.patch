@@ -1,0 +1,62 @@
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -1386,10 +1386,10 @@
+                      tu_autotune::rp_ctx_t *rp_ctx,
+                      tu_autotune::rp_key_opt rp_key)
+ {
+-   if (TU_DEBUG(SYSMEM)) {
+-      cmd->state.rp.gmem_disable_reason = "TU_DEBUG(SYSMEM)";
+-      return true;
+-   }
++   /* TU_DEBUG(SYSMEM) still lets a pass with a transient attachment (below) render in GMEM: in system memory such a pass wrote and
++    * read every transient attachment in DRAM (a 3048x2032 pass with RGBA16F and R32F transients took 9-12 ms of GPU time) and
++    * backed it for good. */
++   const bool forced_sysmem = TU_DEBUG(SYSMEM);
+ 
+    /* can't fit attachments into gmem */
+    if (!cmd->state.tiling->possible) {
+@@ -1442,7 +1442,7 @@
+       return true;
+    }
+ 
+-   if (TU_DEBUG(GMEM)) {
++   if (TU_DEBUG(GMEM) && !forced_sysmem) {
+       cmd->state.rp.gmem_disable_reason = "TU_DEBUG(GMEM)";
+       return false;
+    }
+@@ -1462,6 +1462,11 @@
+       if (iview && !(iview->image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) && iview->image->mem &&
+           iview->image->mem->lazy && !iview->image->mem->bo)
+          return false;
++   }
++
++   if (forced_sysmem) {
++      cmd->state.rp.gmem_disable_reason = "TU_DEBUG(SYSMEM)";
++      return true;
+    }
+ 
+    tu_autotune::render_mode optimal_mode =
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -159,9 +159,21 @@
+ extern "C" __attribute__((visibility("default"))) const char *tu_darwin_frame_build_id(void) {
+  return "pong-22H374-4317907-atomic-retirement";
+ }
++typedef void (*PongFrameSink)(const void *,uint32_t);
++static PongFrameSink pong_frame_sink;
++extern "C" __attribute__((visibility("default"))) void tu_darwin_frame_set_sink(PongFrameSink);
++extern "C" __attribute__((visibility("default"))) void tu_darwin_frame_set_sink(PongFrameSink sink) {
++ __atomic_store_n(&pong_frame_sink,sink,__ATOMIC_RELEASE);
++}
+ extern "C" __attribute__((visibility("default"))) bool tu_darwin_frame_diagnostic(uint32_t method,const void *data,uint32_t bytes) {
+  if(!dw.open || !data || (method!=0x7102 && method!=0x7103) ||
+    (method==0x7102 && bytes!=120) || (method==0x7103 && bytes!=1144))return false;
++ if(method==0x7102) {
++  if(auto sink=__atomic_load_n(&pong_frame_sink,__ATOMIC_ACQUIRE))sink(data,bytes);
++  uint32_t event=0;memcpy(&event,(const uint8_t *)data+16,sizeof(event));
++  // Pass/texture details are process-local; only selected metadata crosses IOKit.
++  if(event!=65 && event!=69)return true;
++ }
+  return dw_call(method,data,bytes,NULL,0)==KERN_SUCCESS;
+ }
+ 

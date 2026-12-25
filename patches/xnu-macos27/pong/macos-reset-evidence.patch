@@ -1,0 +1,63 @@
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -543,8 +543,19 @@ pong_recovery_save_console(unsigned int capacity)
+ }
+ 
++void pong_boot_record_reset(const char *, unsigned int, int);
++
++void
++pong_boot_record_reset(const char *origin, unsigned int mode, int pid)
++{
++	char record[96];
++	snprintf(record, sizeof(record), "%s mode=%#x pid=%d", origin, mode, pid);
++	pong_boot_checkpoint(record);
++	(void)pong_recovery_save_console(128 * 1024);
++}
++
+ static thread_call_data_t pong_console_call;
+ static thread_call_data_t pong_ui_sample_call;
+-static const unsigned int pong_console_intervals[] = {2, 10, 20, 30, 30, 60, 60};
++static const unsigned int pong_console_intervals[] = {2, 10, 20, 30, 30, 60, 60, 120, 120, 120, 120};
+ static unsigned int pong_console_sample;
+ static bool pong_console_saved;
+ 
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -200,6 +200,11 @@ reboot_kernel(int howto, char *message)
+ 	int hostboot_option = 0;
+ 	uint64_t startTime;
+ 
++#if defined(__arm64__)
++	extern void pong_boot_record_reset(const char *, unsigned int, int) __attribute__((weak_import));
++	if (&pong_boot_record_reset) pong_boot_record_reset("XNU reboot requested", (unsigned int)howto, proc_selfpid());
++#endif
++
+ #if defined(ARM64_BOARD_CONFIG_PONG)
+     /* Explicit native recovery uses the board's existing quick reset path,
+      * retaining sync. Native393 shutdown otherwise stops at root unmount
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -994,6 +994,10 @@ PEInitiatePanic(void)
+ #endif // defined(__arm64__)
+ }
+ 
++#if defined(__arm64__)
++extern "C" void pong_boot_record_reset(const char *, unsigned int, int) __attribute__((weak_import));
++#endif
++
+ int
+ PEHaltRestartInternal(unsigned int type, uint32_t details)
+ {
+@@ -1006,6 +1010,12 @@ PEHaltRestartInternal(unsigned int type, uint32_t details)
+ 	static boolean_t  panic_begin_called = FALSE;
+ 
+ 	if (type == kPEHaltCPU || type == kPERestartCPU || type == kPEUPSDelayHaltCPU) {
++#if defined(__arm64__)
++		if (!panic_begin_called && &pong_boot_record_reset) {
++			pong_boot_record_reset("platform halt or restart", type, -1);
++		}
++#endif
++
+ 		/* If we're in the panic path, the locks and memory allocations required below
+ 		 *  could fail. So just try to reboot instead of risking a nested panic.
+ 		 */

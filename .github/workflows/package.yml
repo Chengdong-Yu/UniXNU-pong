@@ -1,0 +1,21 @@
+name: Native iOS source
+
+# Native22G100 images need local original ABI/firmware inputs. The previous
+# hosted22H374 image packager is retired rather than producing mixed images.
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check native source dependencies
+        run: python3 scripts/check-native-source.py
+      - name: Inspect native root source
+        run: python3 kits/PongPlatform24/prepare-native-ios18e.py --check

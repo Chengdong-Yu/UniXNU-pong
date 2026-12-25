@@ -1,0 +1,97 @@
+--- a/bsd/kern/kern_minimac.c
++++ b/bsd/kern/kern_minimac.c
+@@ -236,6 +236,46 @@
+ #define SANDBOX_SYSCALL_CONTAINER_PATH  4
+ #define SANDBOX_CONTAINER_VARIABLE      "CFFIXED_USER_HOME="
+ 
++/* HOME is a fallback only for an actual native application container.
++ * It never identifies an arbitrary user home as a sandbox or grants access.
++ * Existing fixed-user-home selection keeps its original precedence. */
++static int
++pong_native_application_home(const char *home, size_t length, uid_t owner,
++    user_addr_t output, user_size_t capacity)
++{
++	if (!home || !length || length >= MAXPATHLEN || home[0] != '/') return ENOENT;
++	char resolved[MAXPATHLEN];
++	vnode_t directory = NULL;
++	int error = vnode_lookup(home, 0, &directory, vfs_context_current());
++	if (error) return error;
++	int bytes = sizeof(resolved);
++	error = vn_getpath(directory, resolved, &bytes);
++	static const char prefix[] = "/private/var/mobile/Containers/Data/Application/";
++	if (!error && (!vnode_isdir(directory) ||
++	    strncmp(resolved, prefix, sizeof(prefix)-1))) error = ENOENT;
++	if (!error) {
++		const char *identity = resolved + sizeof(prefix)-1;
++		/* Native application data container roots use UUID leaves. */
++		if (strlen(identity) != 36) error = ENOENT;
++		for (unsigned i = 0; !error && i < 36; i++) {
++			const char c = identity[i];
++			const bool dash = i == 8 || i == 13 || i == 18 || i == 23;
++			if (dash ? c != '-' : !((c >= '0' && c <= '9') ||
++			    (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f'))) error = ENOENT;
++		}
++	}
++	struct vnode_attr attributes;
++	VATTR_INIT(&attributes);VATTR_WANTED(&attributes, va_uid);
++	if (!error) error = vnode_getattr(directory, &attributes, vfs_context_current());
++	if (!error && (!VATTR_IS_SUPPORTED(&attributes, va_uid) || attributes.va_uid != owner)) error = EACCES;
++	if (!error) {
++		const size_t result_bytes = strlen(resolved)+1;
++		error = result_bytes <= capacity ? copyout(resolved, output, result_bytes) : ENAMETOOLONG;
++	}
++	vnode_put(directory);
++	return error;
++}
++
+ static int
+ minisandbox_container_path(user_addr_t arg)
+ {
+@@ -248,6 +288,7 @@
+ 	} args;
+ 	const size_t prefix_len = sizeof(SANDBOX_CONTAINER_VARIABLE) - 1;
+ 	proc_t p;
++	uid_t target_uid;
+ 	task_t task;
+ 	vm_map_t map;
+ 	vm_map_copy_t copy = NULL;
+@@ -292,6 +333,9 @@
+ 		proc_rele(p);
+ 		return EINVAL;
+ 	}
++	kauth_cred_t target_cred = kauth_cred_proc_ref(p);
++	target_uid = kauth_cred_getuid(target_cred);
++	kauth_cred_unref(&target_cred);
+ 	/* the same way as sysctl_procargsx(): the task keeps the map alive once the process is let go */
+ 	task_reference(task);
+ 	proc_rele(p);
+@@ -322,10 +366,14 @@
+ 	}
+ 
+ 	end = (const char *)(strings + strings_size);
++	const char *application_home = NULL;
++	size_t application_home_bytes = 0;
++	bool fixed_home = false;
+ 	error = ENOENT;
+ 	for (s = end - argslen; s < end; s += len + 1) {
+ 		len = strnlen(s, end - s);
+ 		if (len > prefix_len && s + len < end && strncmp(s, SANDBOX_CONTAINER_VARIABLE, prefix_len) == 0) {
++			fixed_home = true;
+ 			s += prefix_len;
+ 			len -= prefix_len;
+ 			/* Only the actual absolute container home is a successful answer. */
+@@ -333,7 +381,13 @@
+ 			    (len < args.size ? copyout(s, args.buffer, len + 1) : ENAMETOOLONG);
+ 			break;
+ 		}
+-	}
++		if (len > 5 && s + len < end && !strncmp(s, "HOME=", 5)) {
++			application_home = s+5;application_home_bytes = len-5;
++		}
++	}
++	if (!fixed_home && application_home)
++		error = pong_native_application_home(application_home, application_home_bytes,
++		    target_uid, args.buffer, args.size);
+ 	kmem_free(kernel_map, strings, strings_size);
+ 	return error;
+ }

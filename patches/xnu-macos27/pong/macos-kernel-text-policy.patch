@@ -1,0 +1,23 @@
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -3625,6 +3625,11 @@ __startup_func
+ static void
+ ml_unsafe_kernel_text_init(void)
+ {
++#if defined(ARM64_BOARD_CONFIG_PONG) && !defined(KERNEL_INTEGRITY_KTRR) && \
++    !defined(KERNEL_INTEGRITY_CTRR) && !defined(KERNEL_INTEGRITY_PV_CTRR)
++	_unsafe_kernel_text = false;
++	_unsafe_kernel_text_initialized = true;
++#else
+ 	/* Grab the values written by iBoot. */
+ 
+ 	DTEntry         entry;
+@@ -3636,6 +3641,7 @@ ml_unsafe_kernel_text_init(void)
+ 		_unsafe_kernel_text_initialized = true;
+ 		_unsafe_kernel_text = (0 == *(const int *)value);
+ 	}
++#endif
+ }
+ STARTUP(TUNABLES, STARTUP_RANK_FIRST, ml_unsafe_kernel_text_init);
+ 

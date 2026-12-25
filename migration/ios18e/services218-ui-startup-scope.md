@@ -1,0 +1,11 @@
+# 22G100：217界面启动回归排查
+
+217用户报告未进入界面。USB/REC日志确认SpringBoard和backboardd启动、真实Metal设备及scanout worker创建，随后backboardd线程369在约92秒内占用97% CPU，没有正常提交画面。未捕获CP/SMMU硬件故障或新的界面进程崩溃。实际frames.trace只保留启动资源准备与小型pass，不能将空白界面解释为GPU频率不足。
+
+217的共享UI库为Preferences容量查询新增了IOKit加载依赖。218移除该加载依赖，仅在实际Preferences的Capacity getter内用dlsym解析原生IOKit函数，恢复此前backboardd初始化时的依赖图。容量仍来源于真实128GB Data窗口，原生Settings能力和原厂UUID保留。
+
+同时把原生Gestalt入口COW修补限定到Preferences，CommCenter/tonelibraryd保留原生进程初始化和现有普通动态查询适配。保留真实modem控制传输、RMTFS低32位内存、9GiB OS、ALAC16铃声、HAL producer所有权修复、软件codec、GPU及触摸IRQ。未倒退上游合并，不关闭真实GPU。
+
+以上是针对217新增启动影响面的具体修复，是否解决忙循环以218设备结果为准，不把相关性当作已证明根因。启动参数额外开启两次有界的进程线程栈快照，供仍停住时查明用户态忙线程；没有持续采样、普通重启timer或额外硬件探针。
+
+可选云端服务的旧SIGTRAP与缺少蓝牙硬件服务仍如实保留，未用空Mach端点或屏蔽断言伪造服务完成。重点先恢复正常UI和真实提交，再处理有具体调用栈的其他故障。

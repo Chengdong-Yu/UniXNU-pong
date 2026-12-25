@@ -1,0 +1,22 @@
+diff --git a/iokit/Kernel/IOInterruptEventSource.cpp b/iokit/Kernel/IOInterruptEventSource.cpp
+--- a/iokit/Kernel/IOInterruptEventSource.cpp
++++ b/iokit/Kernel/IOInterruptEventSource.cpp
+@@ -92,6 +92,7 @@ IOInterruptEventSource::init(OSObject *inOwner,
+ 		return false;
+ 	}
+ 
++	flags |= kActive;
+ 	reserved = IOMallocType(ExpansionData);
+ 
+ 	provider = inProvider;
+diff --git a/iokit/Kernel/IOCommandQueue.cpp b/iokit/Kernel/IOCommandQueue.cpp
+--- a/iokit/Kernel/IOCommandQueue.cpp
++++ b/iokit/Kernel/IOCommandQueue.cpp
+@@ -88,6 +88,7 @@ IOCommandQueue::init(OSObject *inOwner,
+ 		return false;
+ 	}
+ 
++	flags |= kActive;
+ 	if (KERN_SUCCESS
+ 	    != semaphore_create(kernel_task, &producerSema, SYNC_POLICY_FIFO, inSize)) {
+ 		return false;

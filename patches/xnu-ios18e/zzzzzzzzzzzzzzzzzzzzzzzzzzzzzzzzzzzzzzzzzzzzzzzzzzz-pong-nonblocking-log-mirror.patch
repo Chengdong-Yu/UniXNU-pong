@@ -1,0 +1,55 @@
+--- a/osfmk/kern/printf.c
++++ b/osfmk/kern/printf.c
+@@ -811,6 +811,16 @@
+  *   - When in a debugger
+  *   - During a panic
+  */
++#if defined(ARM64_BOARD_CONFIG_PONG)
++/* Optional log mirroring must never wait while another formatter owns the
++ * global log lock. Unified logging and fatal handling are independent. */
++bool
++pong_bsd_log_try(void)
++{
++    return lck_ticket_lock_try(&log_lock, &log_lock_grp);
++}
++#endif
++
+ bool
+ bsd_log_lock(bool safe)
+ {
+--- a/libkern/os/log.c
++++ b/libkern/os/log.c
+@@ -128,6 +128,9 @@
+ 
+ extern vm_offset_t kernel_firehose_addr;
+ extern bool bsd_log_lock(bool);
++#if defined(ARM64_BOARD_CONFIG_PONG)
++extern bool pong_bsd_log_try(void);
++#endif
+ extern void bsd_log_unlock(void);
+ extern void logwakeup(void);
+ extern void oslog_stream(bool, firehose_tracepoint_id_u, uint64_t, const void *, size_t);
+@@ -630,7 +633,11 @@
+ 	static bool newlogline = true;
+ 	va_list args_copy;
+ 
+-	if (!bsd_log_lock(safe)) {
++#if defined(ARM64_BOARD_CONFIG_PONG)
++    if (!pong_bsd_log_try()) {
++#else
++    if (!bsd_log_lock(safe)) {
++#endif
+ 		counter_inc(&oslog_msgbuf_dropped_msgcount);
+ 		return;
+ 	}
+@@ -663,7 +670,9 @@
+ 			 * make one loop up to write pointer - 1.
+ 			 */
+ 			p = msgbufp->msg_bufc + position;
+-			for (i = newl = 0; p != msgbufp->msg_bufc + msgbufp->msg_bufx - 1; ++p) {
++            uint32_t scanned = 0;
++            for (i = newl = 0; scanned < msgbufp->msg_size &&
++                p != msgbufp->msg_bufc + msgbufp->msg_bufx - 1; ++p, ++scanned) {
+ 				if (p >= msgbufp->msg_bufc + msgbufp->msg_size) {
+ 					p = msgbufp->msg_bufc;
+ 				}

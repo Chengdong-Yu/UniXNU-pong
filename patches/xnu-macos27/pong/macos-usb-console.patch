@@ -1,0 +1,47 @@
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1334,6 +1334,9 @@
+ 	extern void pong_macos_adreno_start(void) __attribute__((weak_import));
+ 	if (result == KERN_SUCCESS && &pong_macos_adreno_start)
+ 		pong_macos_adreno_start();
++	extern void pong_mac_usb_start(void) __attribute__((weak_import));
++	if (result == KERN_SUCCESS && &pong_mac_usb_start)
++		pong_mac_usb_start();
+ #endif
+ #if (DEVELOPMENT || DEBUG) && defined(XNU_NATIVE_LEGACY_DISPLAY) && XNU_NATIVE_LEGACY_DISPLAY
+ 	/* The original IOSurface personality requires the genuine IOBSD resource.
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -529,9 +529,18 @@
+  * @param str The string of characters to print.
+  * @param size The number of characters in `str` to print.
+  */
++#if defined(ARM64_BOARD_CONFIG_PONG) && XNU_TARGET_OS_OSX
++extern void pong_mac_usb_log(const char *, unsigned) __attribute__((weak_import));
++#endif
++
+ void
+ console_write(char *str, int size)
+ {
++#if defined(ARM64_BOARD_CONFIG_PONG) && XNU_TARGET_OS_OSX
++	if (str && size > 0 && &pong_mac_usb_log) {
++		pong_mac_usb_log(str, (unsigned)size);
++	}
++#endif
+ 	if (disableConsoleOutput) {
+ 		return;
+ 	}
+@@ -617,6 +626,11 @@
+ void
+ console_write_unbuffered(char c)
+ {
++#if defined(ARM64_BOARD_CONFIG_PONG) && XNU_TARGET_OS_OSX
++	if (&pong_mac_usb_log) {
++		pong_mac_usb_log(&c, 1);
++	}
++#endif
+ 	if (disableConsoleOutput) {
+ 		return;
+ 	}

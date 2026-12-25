@@ -1,0 +1,102 @@
+diff --git a/scripts/build-corecrypto-14.py b/scripts/build-corecrypto-14.py
+index 54c5791a..14c048c1 100755
+--- a/scripts/build-corecrypto-14.py
++++ b/scripts/build-corecrypto-14.py
+@@ -74,7 +74,10 @@ for header in SOURCE.glob('*/corecrypto/*.h'):
+         link.symlink_to(header)
+ sdk = subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
+ framework = ROOT / '.cache/fakeroot/System/Library/Frameworks/Kernel.framework/Versions/A'
+-command = ['xcrun', '--sdk', 'iphoneos', 'clang', '-target', TRIPLE, '-isysroot', sdk,
++compiler = ['xcrun', '--sdk', 'iphoneos', 'clang']
++if platform.system() == 'Darwin':
++    compiler = [subprocess.check_output(['xcrun', '--sdk', 'iphoneos', '--find', 'clang'], text=True).strip()]
++command = [*compiler, '-target', TRIPLE, '-isysroot', sdk,
+            '-mkernel', '-ffreestanding', '-fno-builtin', '-fno-stack-check', '-std=gnu99', '-fblocks', '-O2',
+            '-fno-vectorize', '-fno-slp-vectorize', '-mno-implicit-float',
+            '-DKERNEL=1', '-DKERNEL_PRIVATE=1', '-DBUILDKERNEL=1', '-DCC_USE_ASM=0', '-DNDEBUG=1',
+diff --git a/scripts/build-firehose.sh b/scripts/build-firehose.sh
+index 03617e54..eca48dbe 100755
+--- a/scripts/build-firehose.sh
++++ b/scripts/build-firehose.sh
+@@ -24,14 +24,18 @@ s = '\n'.join(lines) + '\n'
+ if p.read_text() != s:
+     p.write_text(s)
+ PY
+-if [ "$(uname -s)" = Linux ]; then
+-  # No Xcode: build the target as its xcconfig describes it. libfirehose_kernel is one source file and one
++if [ "$(uname -s)" = Linux ] || [ "$ARCH" = arm64e ]; then
++  # Build directly on Linux and for arm64e, which the public Xcode target builds as arm64.
++  # libfirehose_kernel is one source file and one
+   # private header (installed through unifdef with COPY_HEADERS_UNIFDEF_FLAGS); symbols stay external, as
+   # Xcode's GCC_SYMBOLS_PRIVATE_EXTERN=NO leaves them.
+   FAKEROOT=$ROOT/.cache/fakeroot
+   WORK=.cache/libdispatch-work
+   mkdir -p build/firehose/obj "$FAKEROOT/usr/local/lib/kernel" "$FAKEROOT/usr/local/include/kernel/os"
+-  xcrun --sdk iphoneos clang -target "$ARCH-apple-ios$IOS_VERSION" -std=gnu11 -Os -g \
++  CLANG=$(xcrun --sdk iphoneos -find clang)
++  SDK=$(xcrun --sdk iphoneos --show-sdk-path)
++  LIBTOOL=$(xcrun -find libtool)
++  "$CLANG" -target "$ARCH-apple-ios$IOS_VERSION" -std=gnu11 -Os -g \
+     -mkernel -nostdinc -Wno-packed \
+     -DKERNEL=1 -DDISPATCH_USE_DTRACE=0 -DOS_ATOMIC_CONFIG_MEMORY_ORDER_DEPENDENCY=1 \
+     -DOS_ATOMIC_CONFIG_STARVATION_FREE_ONLY=0 \
+@@ -39,9 +43,11 @@ if [ "$(uname -s)" = Linux ]; then
+     -I"$FAKEROOT/System/Library/Frameworks/Kernel.framework/Headers" \
+     -I"$FAKEROOT/usr/local/include/os" -I"$FAKEROOT/usr/local/include/firehose" \
+     -I"$FAKEROOT/usr/include" -I"$FAKEROOT/usr/local/include" -I"$WORK/../xnu-work/EXTERNAL_HEADERS" \
++    -isystem "$SDK/usr/include" -isystem "$("$CLANG" -print-resource-dir)/include" \
+     -c "$WORK/src/firehose/firehose_buffer.c" -o build/firehose/obj/firehose_buffer.o
+-  rm -f "$FAKEROOT/usr/local/lib/kernel/libfirehose_kernel.a"
+-  xcrun libtool -static -o "$FAKEROOT/usr/local/lib/kernel/libfirehose_kernel.a" build/firehose/obj/firehose_buffer.o
++  ARCHIVE="$FAKEROOT/usr/local/lib/kernel/libfirehose_kernel.a"
++  "$LIBTOOL" -static -o "$ARCHIVE.next" build/firehose/obj/firehose_buffer.o
++  mv "$ARCHIVE.next" "$ARCHIVE"
+   unifdef -DKERNEL=1 -DOS_FIREHOSE_SPI=1 -DOS_VOUCHER_ACTIVITY_SPI_TYPES=1 -UOS_VOUCHER_ACTIVITY_SPI \
+     -o "$FAKEROOT/usr/local/include/kernel/os/firehose_buffer_private.h" \
+     "$WORK/os/firehose_buffer_private.h" || [ $? -eq 1 ]
+@@ -52,9 +58,9 @@ else
+     CODE_SIGNING_ALLOWED=NO GCC_TREAT_WARNINGS_AS_ERRORS=NO \
+     OBJROOT="$ROOT/build/firehose/obj" SYMROOT="$ROOT/build/firehose/sym" \
+     DSTROOT="$ROOT/.cache/fakeroot" FAKEROOT_DIR="$ROOT/.cache/fakeroot"
+-fi
+-if [ -f .cache/fakeroot/usr/local/lib/kernel/liblibfirehose_kernel.a ]; then
+-  cp .cache/fakeroot/usr/local/lib/kernel/liblibfirehose_kernel.a \
+-    .cache/fakeroot/usr/local/lib/kernel/libfirehose_kernel.a
++  if [ -f .cache/fakeroot/usr/local/lib/kernel/liblibfirehose_kernel.a ]; then
++    cp .cache/fakeroot/usr/local/lib/kernel/liblibfirehose_kernel.a \
++      .cache/fakeroot/usr/local/lib/kernel/libfirehose_kernel.a
++  fi
+ fi
+ xcrun lipo -info .cache/fakeroot/usr/local/lib/kernel/libfirehose_kernel.a
+diff --git a/scripts/build-xnu-4k-baseline.sh b/scripts/build-xnu-4k-baseline.sh
+index 394299b9..823fb5c4 100755
+--- a/scripts/build-xnu-4k-baseline.sh
++++ b/scripts/build-xnu-4k-baseline.sh
+@@ -152,8 +152,12 @@ if [ ! -f "$KERNEL_SDKROOT/.xnu-$XNU_VERSION-headers" ]; then
+     ${XNU_HOST_MAKE_ARGS[@]+"${XNU_HOST_MAKE_ARGS[@]}"}
+   touch "$KERNEL_SDKROOT/.xnu-$XNU_VERSION-headers"
+ fi
+-if [ ! -f "$KERNEL_SDKROOT/usr/local/lib/kernel/libfirehose_kernel.a" ]; then
++FIREHOSE_TARGET="$XNU_ARCH_STRING:$IOS_VERSION"
++FIREHOSE_STAMP="$KERNEL_SDKROOT/.firehose-target"
++if [ ! -f "$KERNEL_SDKROOT/usr/local/lib/kernel/libfirehose_kernel.a" ] ||
++   [ "$(cat "$FIREHOSE_STAMP" 2>/dev/null || true)" != "$FIREHOSE_TARGET" ]; then
+   bash scripts/build-firehose.sh
++  printf '%s\n' "$FIREHOSE_TARGET" > "$FIREHOSE_STAMP"
+ fi
+ if [ "$(uname -s)" = Linux ]; then
+   python3 scripts/linux/prepare-xnu.py libs
+diff --git a/scripts/unixnu/feeds.py b/scripts/unixnu/feeds.py
+index a20e9fe1..0e6502ad 100644
+--- a/scripts/unixnu/feeds.py
++++ b/scripts/unixnu/feeds.py
+@@ -139,6 +139,9 @@ def resolve(ctx):
+     result = {}
+ 
+     def add(kind, name, path, origin, source=None):
++        if source is None and kind == 'refer':
++            # A local checkout changes where a reference is read, not the selected OS ABI.
++            source = sources.get((kind, name))
+         result.setdefault((kind, name), Module(kind, name, path, origin, source))
+ 
+     plural = {kind: KINDS[kind] for kind in KINDS}

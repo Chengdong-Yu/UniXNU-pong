@@ -1,0 +1,15 @@
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1606,11 +1606,6 @@
+ void
+ exit(proc_t p, struct exit_args *uap, int *retval)
+ {
+-	/* exit-trace (BootUiTraceProbe.c, the board's): the user frames of a listed process's exit(), with the cache slide. */
+-	extern void native_exit_trace(int pid, const char *name, int status) __attribute__((weak_import));
+-	if (native_exit_trace) {
+-		native_exit_trace(proc_getpid(p), p->p_comm, (int)uap->rval);
+-	}
+ 	p->p_xhighbits = ((uint32_t)(uap->rval) & 0xFF000000) >> 24;
+ 	exit1(p, W_EXITCODE((uint32_t)uap->rval, 0), retval);
+ 

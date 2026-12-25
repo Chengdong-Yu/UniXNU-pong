@@ -1,0 +1,51 @@
+{
+  "board": "Pong",
+  "soc": "SM8475",
+  "codec": "WCD938x",
+  "reset_gpio": 43,
+  "codec_1v8_rail": "smpb10",
+  "codec_mic_bias_rail": "bobc1",
+  "lpi_tlmm": "0x03440000",
+  "lpi_slew": "0x034da000",
+  "tx_macro": "0x03220000",
+  "va_macro": "0x033f0000",
+  "tx_swr_master": "0x033b0000",
+  "rx_swr_master": "0x03210000",
+  "tx_codec_id": "0x000d01170223",
+  "rx_codec_id": "0x000d01170224",
+  "microphone_route": {
+    "primary": "AMIC1/ADC1",
+    "secondary": "AMIC5/ADC4",
+    "tx_decimators": [
+      2,
+      3
+    ],
+    "primary_map": "SWRM_TX2_CH1",
+    "secondary_map": "SWRM_TX3_CH2",
+    "handset_adc_gain": 6,
+    "capture_implementation": "Factory AMIC1/ADC1 plus AMIC5/ADC4; slave ports0/1 lanes1/2 -> masterDP2ch1/DP3ch2 -> TXdec2/3 -> codecDMA TX3mask12; physical48k S16 two-channel capture, primary PCM to native mono; real nonzero primary PCM and retirement required",
+    "soundwire_bus_Hz": 9600000,
+    "soundwire_sample_interval": 3,
+    "native_mono_source": "primary physical channel; reference channel measured independently"
+  },
+  "receiver": {
+    "amplifier": "TFA9873",
+    "factory_chip_selector": 1,
+    "factory_profile": "receiver",
+    "transport": "tertiary MI2S"
+  },
+  "source_revision": "NothingOSS c402fcdb3a1523d10b15ef1123bced45456f7592",
+  "capturing_qualified": false,
+  "native_input_published": false,
+  "receiver_system_route_qualified": false,
+  "codec_mic_bias_supply_uV": 3296000,
+  "voice_media": {
+    "framework": "AudioReach VCPM and modem mailboxes",
+    "factory_graph_source": "Actual board ACDB, private local input",
+    "actual_RX_module_count": 35,
+    "actual_TX_module_count": 40,
+    "rx_tx_graphs_published": false,
+    "voice_audio_qualified": false,
+    "missing": "VCPM/mailbox RX/TX graph/control links; independent owned OOB/calibration DMA and ACK/teardown; actual call lifecycle to audio worker; native route/mute; audio-PD modules; nonzero capture and acoustic receiver qualification"
+  }
+}

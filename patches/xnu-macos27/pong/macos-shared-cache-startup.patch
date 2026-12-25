@@ -1,0 +1,92 @@
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -2276,6 +2276,12 @@ shared_region_map_and_slide_2_np(
+ 	files_count = uap->files_count;
+ 	mappings_count = uap->mappings_count;
+ 
++#if defined(__arm64__)
++	extern void pong_boot_checkpoint(const char *) __attribute__((weak_import));
++	const bool trace_init = &pong_boot_checkpoint && proc_getpid(p) == 1 && files_count != 0 && mappings_count != 0;
++	if (trace_init) pong_boot_checkpoint("pid1: dyld shared cache map enter");
++#endif
++
+ 	SHARED_REGION_TRACE_DEBUG(
+ 		("shared_region: %p [%d(%s)] -> map_and_slide(0x%llx)\n",
+ 		(void *)VM_KERNEL_ADDRPERM(current_thread()),
+@@ -2450,6 +2456,14 @@ done:
+ 		proc_getpid(p), p->p_comm,
+ 		(uint64_t)uap->mappings_u, kr));
+ 
++#if defined(__arm64__)
++	if (trace_init) {
++		char status[80];
++		snprintf(status, sizeof(status), "pid1: dyld shared cache map result=%d", kr);
++		pong_boot_checkpoint(status);
++	}
++#endif
++
+ 	return kr;
+ }
+ 
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -534,7 +534,7 @@ pong_recovery_save_console(unsigned int capacity)
+ }
+ 
+ static thread_call_data_t pong_console_call;
+-static const unsigned int pong_console_intervals[] = {2, 10, 20, 30, 30};
++static const unsigned int pong_console_intervals[] = {2, 10, 20, 30, 30, 60, 60};
+ static unsigned int pong_console_sample;
+ static bool pong_console_saved;
+ 
+@@ -548,16 +548,35 @@ pong_console_schedule(void)
+ }
+ 
+ static void
+-pong_console_sample_boot(thread_call_param_t context __unused, thread_call_param_t value __unused)
++pong_console_sample_boot(thread_call_param_t context, thread_call_param_t value __unused)
+ {
++	thread_t init_thread = context;
++	const bool interrupts_enabled = ml_set_interrupts_enabled(false);
++	const bool acquired = simple_lock_try(&init_thread->sched_lock, &thread_lck_grp);
++	unsigned int state = 0;
++	unsigned int hint = 0;
++	if (acquired) {
++		state = init_thread->state;
++		hint = thread_get_block_hint(init_thread);
++		thread_unlock(init_thread);
++	}
++	ml_set_interrupts_enabled(interrupts_enabled);
++	if (acquired) {
++		printf("Pong PID 1 sample %u: state=%#x wait=%#x\n", pong_console_sample + 1, state, hint);
++	} else {
++		printf("Pong PID 1 sample %u: scheduler lock busy\n", pong_console_sample + 1);
++	}
+ 	if (pong_recovery_save_console(64 * 1024) && !pong_console_saved) {
+ 		pong_console_saved = true;
+ 		pong_boot_checkpoint("boot console PASS: snapshot saved");
+ 	}
+ 	if (++pong_console_sample < sizeof(pong_console_intervals) / sizeof(pong_console_intervals[0])) {
+ 		pong_console_schedule();
+-	} else if (!pong_console_saved) {
+-		pong_boot_checkpoint("boot console FAIL: no snapshot saved");
++	} else {
++		if (!pong_console_saved) {
++			pong_boot_checkpoint("boot console FAIL: no snapshot saved");
++		}
++		thread_deallocate(init_thread);
+ 	}
+ }
+ 
+@@ -574,6 +593,8 @@ pong_boot_pid1_snapshot_start(void)
+ 		pong_boot_checkpoint("boot console SKIP: no reserved ring");
+ 		return;
+ 	}
+-	thread_call_setup_with_options(&pong_console_call, pong_console_sample_boot, NULL,
++	thread_t init_thread = current_thread();
++	thread_reference(init_thread);
++	thread_call_setup_with_options(&pong_console_call, pong_console_sample_boot, init_thread,
+ 	    THREAD_CALL_PRIORITY_LOW, THREAD_CALL_OPTIONS_ONCE);
+ 	pong_console_schedule();

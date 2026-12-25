@@ -1,0 +1,17 @@
+diff --git a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
+--- a/bsd/kern/kern_mib.c
++++ b/bsd/kern/kern_mib.c
+@@ -781,6 +781,13 @@ static int
+ sysctl_ephemeral_storage
+ (__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+ {
++#if defined(__arm64__)
++	extern bool pong_data_is_volatile(void) __attribute__((weak_import));
++	if (&pong_data_is_volatile && pong_data_is_volatile()) {
++		uint32_t active = 1;
++		return SYSCTL_OUT(req, &active, sizeof(active));
++	}
++#endif
+ 	if (property_existence.ephemeral_storage) {
+ 		return SYSCTL_OUT(req, &ephemeral_storage, sizeof(ephemeral_storage));
+ 	} else {

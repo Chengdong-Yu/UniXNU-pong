@@ -1,0 +1,782 @@
+--- a/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
++++ b/crates/metal2vulkan-runtime/src/command_buffer/mod.rs
+@@ -4411,6 +4411,8 @@
+     /// waiters once the transition's [`Hold`] (and every other) is gone, and they wait for the
+     /// trails below the mark. Waits from inside these steps answer as [`own`] says.
+     fn complete(self: &Arc<Self>, result: Result<(), CommandBufferError>) {
++        let trace = Arc::as_ptr(self) as usize;
++        crate::stage_trace::mark(trace, crate::stage_trace::Stage::CompleteBegin, 0);
+         // A thread sleeps on `changed`, as the state's lock below reads.
+         let parked;
+         // Its command pool, where it settled, whose primary the device's spares begin ahead once
+@@ -4581,6 +4583,7 @@
+         }
+         // The holds taken above go here, with no lock of the command buffer's held, before any
+         // handler of its runs: a detach from one of them detaches (`detach.rs`).
++        crate::stage_trace::mark(trace, crate::stage_trace::Stage::CompleteState, 0);
+         drop(submitted_holds);
+         self.wake_parked(parked);
+         let buffer = CommandBuffer(Arc::clone(self));
+@@ -4595,6 +4598,7 @@
+                 exit_guard::program(|| handler(&buffer));
+             }
+         }
++        crate::stage_trace::mark(trace, crate::stage_trace::Stage::CompleteHandlers, 0);
+         let handled = Instant::now();
+         drop(buffer);
+         // Its queue's slot comes back as its last completed handler returns, as Metal's does: a
+@@ -4675,6 +4679,7 @@
+         }
+         // The gate notifies its waiters only where it opened here, which this transition's own
+         // hold holds it from: the notify for them is that hold's, as it goes (`gate.rs`).
++        crate::stage_trace::mark(trace, crate::stage_trace::Stage::CompleteRetained, 0);
+         let notified = self.gate.finish();
+         self.device.shared().counts.command_buffer_wake(notified);
+         // Its pool's primary begun ahead, where no command buffer took the pool since
+@@ -4685,6 +4690,7 @@
+             let shared = self.device.shared();
+             shared.spares.begin_ahead(shared, pool);
+         }
++        crate::stage_trace::mark(trace, crate::stage_trace::Stage::CompleteEnd, 0);
+     }
+ }
+ 
+--- a/crates/metal2vulkan-runtime/src/creation.rs
++++ b/crates/metal2vulkan-runtime/src/creation.rs
+@@ -166,7 +166,7 @@
+ /// The call stacks that allocated device memory of 4 MiB or more, most bytes first.
+ pub fn allocation_sites() -> Vec<AllocationSite> {
+     let mut sites = SITES.lock().map(|sites| sites.clone()).unwrap_or_default();
+-    sites.sort_by(|a, b| b.bytes.cmp(&a.bytes));
++    sites.sort_by_key(|site| std::cmp::Reverse(site.bytes));
+     sites
+ }
+ 
+--- a/crates/metal2vulkan-runtime/src/device/room.rs
++++ b/crates/metal2vulkan-runtime/src/device/room.rs
+@@ -92,29 +92,41 @@
+         return;
+     };
+     let shared = device.shared();
++    crate::memory::reap_retired(&shared.memory, shared.vk());
+     crate::memory::keep_room(&shared.memory, shared.vk(), &shared.counts);
+ }
+ 
+ /// The thread's loop: a pass for each time room was asked since the last, until stopped.
+ fn run(shared: &Shared, weak: &WeakDevice) {
+     loop {
+-        {
++        let requested = {
+             let mut state = lock(&shared.state);
+             while !state.asked && !state.stopping {
+-                state = shared
++                let (next, timeout) = shared
+                     .work
+-                    .wait(state)
++                    .wait_timeout(state, std::time::Duration::from_millis(250))
+                     .unwrap_or_else(PoisonError::into_inner);
++                state = next;
++                if timeout.timed_out() {
++                    break;
++                }
+             }
+             if state.stopping {
+                 return;
+             }
++            let requested = state.asked;
+             state.asked = false;
+-        }
++            requested
++        };
+         let Some(device) = weak.upgrade() else {
+             return;
+         };
+-        keep(&device);
++        if requested {
++            keep(&device);
++        } else {
++            let parts = device.shared();
++            crate::memory::reap_retired(&parts.memory, parts.vk());
++        }
+         // Outside the state's lock: it may be the device's last handle, whose teardown stops
+         // this thread.
+         drop(device);
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -74,17 +74,6 @@
+ /// (`runtime_lane::pool_churn`).
+ pub(super) const KEPT_EMPTY_BLOCKS: usize = 2;
+ 
+-// Optional board budget for idle memory only. The upstream default remains
+-// unchanged when unset; live resources and submitted DMA are never reclaimed.
+-fn board_spare_limit() -> Option<u64> {
+-    static LIMIT: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+-    *LIMIT.get_or_init(|| {
+-        std::env::var("METAL2VULKAN_SPARE_IMAGE_MIB").ok()?
+-            .parse::<u64>().ok()?.checked_mul(1 << 20)
+-    })
+-}
+-
+-
+ /// How long a kept empty pooled block beyond its pool's one stays empty before it is freed
+ /// ([`Pool::stale`]): a frame's dip comes back well within it.
+ pub(super) const KEPT_EMPTY_FOR: Duration = Duration::from_secs(1);
+@@ -111,6 +100,52 @@
+ /// ([`Memory::release_kept`]) and when the system reports memory pressure
+ /// ([`Memory::release_spare`]).
+ pub(super) const SPARE_FOR: Duration = Duration::from_secs(10);
++
++/// Maximum backing waiting for physical release on the room worker.
++const RETIRED_BYTES: u64 = 128 << 20;
++/// Small frees do not need another thread handoff.
++const RETIRE_MIN_BYTES: u64 = 256 << 10;
++
++fn trace_memory(pool: (Holds, u32), bytes: u64, available: u64, kind: u32) -> usize {
++    use crate::stage_trace::{self, Stage};
++    use std::sync::atomic::{AtomicUsize, Ordering};
++    if bytes < RETIRE_MIN_BYTES || !stage_trace::diagnostics() {
++        return 0;
++    }
++    static NEXT: AtomicUsize = AtomicUsize::new(1);
++    let id = (1usize << (usize::BITS - 1)) | NEXT.fetch_add(1, Ordering::Relaxed);
++    stage_trace::mark(id, Stage::MemoryBegin, kind);
++    stage_trace::mark(
++        id,
++        Stage::MemoryPool,
++        if kind == 3 {
++            0x80000000 | pool.1
++        } else {
++            pool.1 * 2 + u32::from(pool.0 == Holds::Images)
++        },
++    );
++    stage_trace::mark(
++        id,
++        Stage::MemoryBytes,
++        (bytes >> 10).min(u64::from(u32::MAX)) as u32,
++    );
++    stage_trace::mark(
++        id,
++        Stage::MemoryAvailable,
++        (available >> 10).min(u64::from(u32::MAX)) as u32,
++    );
++    id
++}
++
++fn trace_handle(id: usize, memory: vk::DeviceMemory) {
++    use crate::stage_trace::{self, Stage};
++    use ash::vk::Handle;
++    if id != 0 {
++        let raw = memory.as_raw();
++        stage_trace::mark(id, Stage::MemoryHandleLow, raw as u32);
++        stage_trace::mark(id, Stage::MemoryHandleHigh, (raw >> 32) as u32);
++    }
++}
+ 
+ /// A dedicated block of images whose image went, kept for the next dedicated image of its pool
+ /// ([`SPARE_FOR`]).
+@@ -586,7 +621,7 @@
+         let kept = (self.blocks.iter().enumerate())
+             .filter(|&(other, block)| other != index && block.as_ref().is_some_and(PoolBlock::kept))
+             .count();
+-        if !dedicated && kept < if board_spare_limit().is_some() { 1 } else { KEPT_EMPTY_BLOCKS } {
++        if !dedicated && kept < KEPT_EMPTY_BLOCKS {
+             if let Some(block) = self.blocks[index].as_mut() {
+                 block.emptied = Some(now);
+             }
+@@ -659,7 +694,9 @@
+             let (count, total) = match (imported(&block.payload), block.dedicated) {
+                 (true, _) => (&mut census.imported, &mut census.imported_bytes),
+                 (false, true) => (&mut census.dedicated, &mut census.dedicated_bytes),
+-                (false, false) if block.ranges.is_empty() => (&mut census.empty, &mut census.empty_bytes),
++                (false, false) if block.ranges.is_empty() => {
++                    (&mut census.empty, &mut census.empty_bytes)
++                }
+                 (false, false) => {
+                     census.pooled_used_bytes += block.ranges.used();
+                     (&mut census.pooled, &mut census.pooled_bytes)
+@@ -1092,6 +1129,10 @@
+     /// The dedicated blocks of images kept for the next dedicated image of their pool
+     /// ([`SPARE_FOR`]).
+     spare: Vec<Spare>,
++    /// Owned, unused backing released by the room worker, with no program-owned holds.
++    retired: std::collections::VecDeque<(usize, Block, FreeCause)>,
++    retiring_bytes: Arc<std::sync::atomic::AtomicU64>,
++    retiring_count: Arc<std::sync::atomic::AtomicU64>,
+ }
+ 
+ impl Memory {
+@@ -1128,6 +1169,9 @@
+             log: None,
+             binds_wait: binds_wait(driver),
+             spare: Vec::new(),
++            retired: std::collections::VecDeque::new(),
++            retiring_bytes: Arc::new(std::sync::atomic::AtomicU64::new(0)),
++            retiring_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+         }
+     }
+ 
+@@ -1207,6 +1251,12 @@
+             census.empty += 1;
+             census.empty_bytes += spare.block.size;
+         }
++        census.empty += self
++            .retiring_count
++            .load(std::sync::atomic::Ordering::Relaxed);
++        census.empty_bytes += self
++            .retiring_bytes
++            .load(std::sync::atomic::Ordering::Relaxed);
+         census
+     }
+ 
+@@ -1475,22 +1525,17 @@
+         let pool = self.pool(holds, type_index);
+         let (freed, stale) = (pool.release(block, offset, size, now), pool.stale(now));
+         if let Some(stale) = stale {
+-            // SAFETY: nothing is placed in a kept empty block, and no command reads it.
+-            drop(unsafe { self.let_go(device, stale, FreeCause::KeptStale, None) });
++            if holds == Holds::Images && stale.plain() {
++                self.keep_spare(device, (holds, type_index), stale, now);
++            } else {
++                // SAFETY: nothing is placed in a kept empty block, and no command reads it.
++                drop(unsafe { self.let_go(device, stale, FreeCause::KeptStale, None) });
++            }
+         }
+         self.age_spare(device, now);
+         match freed {
+-            Some((block, true)) if holds == Holds::Images && block.plain() &&
+-                board_spare_limit().map_or(true, |limit| {
+-                    let kept = self.spare.iter().fold(0u64, |sum, spare| sum.saturating_add(spare.block.size));
+-                    block.size <= limit.saturating_sub(kept)
+-                }) => {
+-                self.say_block("kept a dedicated block of an image spare", &block);
+-                self.spare.push(Spare {
+-                    pool: (holds, type_index),
+-                    block,
+-                    since: now,
+-                });
++            Some((block, _)) if holds == Holds::Images && block.plain() => {
++                self.keep_spare(device, (holds, type_index), block, now);
+                 after
+             }
+             Some((block, dedicated)) => {
+@@ -1517,7 +1562,30 @@
+                 .extract_if(.., |spare| spare.pool.1 == type_index)
+                 .map(|spare| spare.block),
+         );
+-        let count = blocks.len();
++        // Allocation failure must reclaim queued backing before retrying Vulkan.
++        let mut count = blocks.len();
++        while let Some(index) = self
++            .retired
++            .iter()
++            .position(|(_, block, _)| block.type_index == type_index)
++        {
++            let (id, block, cause) = self.retired.remove(index).expect("found retired block");
++            count += 1;
++            let bytes = block.size;
++            if id != 0 {
++                crate::stage_trace::mark(id, crate::stage_trace::Stage::MemoryFreeBegin, 0);
++            }
++            // SAFETY: retired blocks have no placement, owner or pending GPU user.
++            unsafe { block.release(device) };
++            self.freed_by[cause as usize] += 1;
++            self.retiring_bytes
++                .fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
++            self.retiring_count
++                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
++            if id != 0 {
++                crate::stage_trace::mark(id, crate::stage_trace::Stage::MemoryFreeEnd, 0);
++            }
++        }
+         for block in blocks {
+             // SAFETY: nothing is placed in a kept empty block, and no command reads it.
+             drop(unsafe { self.let_go(device, block, FreeCause::KeptForRoom, None) });
+@@ -1525,10 +1593,35 @@
+         count
+     }
+ 
++    /// Keep unused owned image backing spare ([`SPARE_FOR`]). No byte limit: spares go when they
++    /// age, when a block of their type cannot be made and on memory pressure. A limit freed spares
++    /// the render server made again within seconds, each a new allocation wired page by page while
++    /// the compressor freed pages for it (untagged-102cb4a069: 13-14 us a page).
++    fn keep_spare(&mut self, device: &ash::Device, pool: (Holds, u32), block: Block, now: Instant) {
++        let id = trace_memory(pool, block.size, 0, 3);
++        trace_handle(id, block.memory);
++        let _ = device;
++        self.spare.push(Spare {
++            pool,
++            block,
++            since: now,
++        });
++        let bytes = self.spare.iter().map(|spare| spare.block.size).sum::<u64>();
++        if id != 0 {
++            crate::stage_trace::mark(
++                id,
++                crate::stage_trace::Stage::MemoryCached,
++                (bytes >> 10) as u32,
++            );
++        }
++    }
++
+     /// Free the spare blocks that stayed spare for [`SPARE_FOR`] at `now`.
+     fn age_spare(&mut self, device: &ash::Device, now: Instant) {
+         let stale: Vec<Spare> = (self.spare)
+-            .extract_if(.., |spare| now.saturating_duration_since(spare.since) >= SPARE_FOR)
++            .extract_if(.., |spare| {
++                now.saturating_duration_since(spare.since) >= SPARE_FOR
++            })
+             .collect();
+         for spare in stale {
+             // SAFETY: nothing is placed in a spare block, and no command reads it.
+@@ -1546,6 +1639,16 @@
+                     && spare.block.size >= size
+                     && spare.block.size - size <= spare.block.size / 4
+             })
++            .min_by_key(|(_, spare)| spare.block.size)?;
++        Some(self.spare.swap_remove(index).block)
++    }
++
++    /// The smallest spare block of `pool` of at least `size` bytes, taken out to give the pool
++    /// room ([`keep_room`]): a spare is memory already made, where a new block is a fresh
++    /// allocation that may wait for the system to free pages.
++    fn take_spare_for_room(&mut self, pool: (Holds, u32), size: u64) -> Option<Block> {
++        let (index, _) = (self.spare.iter().enumerate())
++            .filter(|(_, spare)| spare.pool == pool && spare.block.size >= size)
+             .min_by_key(|(_, spare)| spare.block.size)?;
+         Some(self.spare.swap_remove(index).block)
+     }
+@@ -1601,13 +1704,52 @@
+         cause: FreeCause,
+         after: Option<Box<dyn Send>>,
+     ) -> Option<Box<dyn Send>> {
+-        self.freed_by[block.cause(cause) as usize] += 1;
++        let counted_cause = block.cause(cause);
+         let Some(parking) = &self.parking else {
++            use std::sync::atomic::Ordering;
++            let id = trace_memory((Holds::Buffers, block.type_index), block.size, 0, 3);
++            trace_handle(id, block.memory);
++            // Imported memory and program-owned keep-alives retain their synchronous release contract.
++            let can_defer = block.plain()
++                && after.is_none()
++                && block.size >= RETIRE_MIN_BYTES
++                && cause != FreeCause::KeptForRoom;
++            if can_defer
++                && self
++                    .retiring_bytes
++                    .load(Ordering::Relaxed)
++                    .saturating_add(block.size)
++                    <= RETIRED_BYTES
++            {
++                let bytes =
++                    self.retiring_bytes.fetch_add(block.size, Ordering::Relaxed) + block.size;
++                self.retiring_count.fetch_add(1, Ordering::Relaxed);
++                self.retired.push_back((id, block, counted_cause));
++                if id != 0 {
++                    crate::stage_trace::mark(
++                        id,
++                        crate::stage_trace::Stage::MemoryDeferred,
++                        (bytes >> 10) as u32,
++                    );
++                }
++                return None;
++            }
++            if id != 0 {
++                if can_defer {
++                    crate::stage_trace::mark(id, crate::stage_trace::Stage::MemoryQueueFull, 0);
++                }
++                crate::stage_trace::mark(id, crate::stage_trace::Stage::MemoryFreeBegin, 0);
++            }
++            self.freed_by[counted_cause as usize] += 1;
+             self.say_block("freed a block", &block);
+             // SAFETY: the caller's.
+             unsafe { block.release(device) };
++            if id != 0 {
++                crate::stage_trace::mark(id, crate::stage_trace::Stage::MemoryFreeEnd, 0);
++            }
+             return after;
+         };
++        self.freed_by[counted_cause as usize] += 1;
+         self.say_block(
+             "a block goes, freed once the batches in flight complete",
+             &block,
+@@ -1849,6 +1991,11 @@
+             .flat_map(|pool| pool.drain())
+             .collect();
+         blocks.extend(self.spare.drain(..).map(|spare| spare.block));
++        blocks.extend(self.retired.drain(..).map(|(_, block, _)| block));
++        self.retiring_bytes
++            .store(0, std::sync::atomic::Ordering::Relaxed);
++        self.retiring_count
++            .store(0, std::sync::atomic::Ordering::Relaxed);
+         for block in blocks {
+             self.say_block("freed a block as the device is destroyed", &block);
+             self.freed_by[block.cause(FreeCause::Teardown) as usize] += 1;
+@@ -2221,22 +2368,36 @@
+             true => size,
+             false => lock(memory).next_block_bytes(pool, size),
+         };
++        let available = lock(memory).pool(pool.0, pool.1).room();
++        let trace = trace_memory(pool, block_size, available, 1);
+         if fit == Fit::Pooled {
+             if let Some(placement) =
+                 lock(memory).place_pooled(device, pool, (size, align), addressed, class)?
+             {
++                trace_handle(trace, placement.memory);
++                if trace != 0 {
++                    crate::stage_trace::mark(trace, crate::stage_trace::Stage::MemoryReused, 1);
++                }
+                 return Ok(placement);
+             }
+         }
+         // A dedicated image takes a spare block of its pool where one fits ([`SPARE_FOR`]); one
+         // placed apart takes memory no submission has used ([`Fit`]).
+-        if dedicated && fit == Fit::Pooled && holds == Holds::Images && addressed.is_none() {
++        if fit == Fit::Pooled && holds == Holds::Images && addressed.is_none() {
+             let mut memory = lock(memory);
+-            if let Some(block) = memory.take_spare(device, pool, size) {
++            if let Some(block) =
++                memory.take_spare(device, pool, if dedicated { size } else { block_size })
++            {
+                 let bytes = block.size;
+                 memory.say_block("took a spare dedicated block for an image", &block);
+-                let index = memory.pool(pool.0, pool.1).add(bytes, true, block, size);
++                let index = memory
++                    .pool(pool.0, pool.1)
++                    .add(bytes, dedicated, block, size);
+                 let placement = memory.placement(pool, index, 0, size, false);
++                trace_handle(trace, placement.memory);
++                if trace != 0 {
++                    crate::stage_trace::mark(trace, crate::stage_trace::Stage::MemoryReused, 2);
++                }
+                 memory.say_placement("placed", &placement, Some(class));
+                 return Ok(placement);
+             }
+@@ -2250,14 +2411,26 @@
+         };
+         match made {
+             Ok(block) => {
++                trace_handle(trace, block.memory);
++                if trace != 0 {
++                    crate::stage_trace::mark(trace, crate::stage_trace::Stage::MemoryAllocated, 1);
++                }
+                 let mut memory = lock(memory);
+                 let index = memory.add_block(pool, block, block_size, dedicated, size);
+                 let placement = memory.placement(pool, index, 0, size, addressed.is_some());
+                 memory.say_placement("placed", &placement, Some(class));
+                 return Ok(placement);
+             }
+-            Err(error @ Error::OutOfMemory(_)) => failure = error,
+-            Err(error) => return Err(error),
++            Err(error) => {
++                if trace != 0 {
++                    crate::stage_trace::mark(trace, crate::stage_trace::Stage::MemoryAllocated, 0);
++                }
++                if matches!(error, Error::OutOfMemory(_)) {
++                    failure = error;
++                } else {
++                    return Err(error);
++                }
++            }
+         }
+     }
+     Err(failure)
+@@ -2270,6 +2443,35 @@
+ /// with room rather than making one. A block of buffers gets its buffer of addresses (counted in
+ /// `counts`) where blocks carry one. A block that fails to be made, or a pool the query fails for,
+ /// is left to the placement that needs it.
++/// Release owned unused backing on the room worker, outside the allocator lock.
++pub(super) fn reap_retired(memory: &Mutex<Memory>, device: &ash::Device) {
++    use std::sync::atomic::Ordering;
++    let (blocks, bytes, count) = {
++        let mut memory = lock(memory);
++        memory.age_spare(device, Instant::now());
++        let blocks: Vec<_> = memory.retired.drain(..).collect();
++        (
++            blocks,
++            Arc::clone(&memory.retiring_bytes),
++            Arc::clone(&memory.retiring_count),
++        )
++    };
++    for (id, block, cause) in blocks {
++        let size = block.size;
++        if id != 0 {
++            crate::stage_trace::mark(id, crate::stage_trace::Stage::MemoryFreeBegin, 0);
++        }
++        // SAFETY: retired blocks contain no placement, pending GPU reader or program-owned keep-alive.
++        unsafe { block.release(device) };
++        lock(memory).freed_by[cause as usize] += 1;
++        bytes.fetch_sub(size, Ordering::Relaxed);
++        count.fetch_sub(1, Ordering::Relaxed);
++        if id != 0 {
++            crate::stage_trace::mark(id, crate::stage_trace::Stage::MemoryFreeEnd, 0);
++        }
++    }
++}
++
+ pub(super) fn keep_room(memory: &Mutex<Memory>, device: &ash::Device, counts: &Counters) {
+     let (lacking, maker) = {
+         let mut memory = lock(memory);
+@@ -2289,19 +2491,205 @@
+         (lacking, memory.maker())
+     };
+     for (pool, bytes) in lacking {
++        let available = lock(memory).pool(pool.0, pool.1).room();
++        let trace = trace_memory(pool, bytes, available, 2);
++        // A spare image block gives the room without a new allocation.
++        if pool.0 == Holds::Images {
++            let mut memory = lock(memory);
++            memory.age_spare(device, Instant::now());
++            if let Some(block) = memory.take_spare_for_room(pool, bytes / 2) {
++                trace_handle(trace, block.memory);
++                if trace != 0 {
++                    crate::stage_trace::mark(trace, crate::stage_trace::Stage::MemoryReused, 3);
++                }
++                memory.say_block("took a spare block of images for room", &block);
++                let size = block.size;
++                memory.pool(pool.0, pool.1).add(size, false, block, 0);
++                continue;
++            }
++        }
+         let addressed = (pool.0 == Holds::Buffers).then_some(counts);
+         let Ok(block) = maker.make(device, pool.1, bytes, addressed) else {
+             continue;
+         };
++        trace_handle(trace, block.memory);
++        if trace != 0 {
++            crate::stage_trace::mark(trace, crate::stage_trace::Stage::MemoryAllocated, 1);
++        }
+         let mut memory = lock(memory);
+         if memory.pool(pool.0, pool.1).has_room(bytes / 2) {
+             let what = "made a pooled block and freed it at once, its pool having room";
+             memory.say_block(what, &block);
+-            drop(memory);
+-            // SAFETY: nothing is placed in the block, which no command reads.
+-            unsafe { block.release(device) };
++            if pool.0 == Holds::Images && block.plain() {
++                memory.keep_spare(device, pool, block, Instant::now());
++            } else {
++                // SAFETY: nothing is placed in the block, which no command reads.
++                drop(unsafe { memory.let_go(device, block, FreeCause::KeptForRoom, None) });
++            }
+             continue;
+         }
+         memory.add_block(pool, block, bytes, false, 0);
+     }
+ }
++
++#[cfg(test)]
++mod latency_tests {
++    use super::*;
++    use ash::vk::Handle;
++    use std::sync::atomic::{AtomicU64, Ordering};
++
++    static SERIAL: Mutex<()> = Mutex::new(());
++    static FREED: AtomicU64 = AtomicU64::new(0);
++    static WORKER_FREED: AtomicU64 = AtomicU64::new(0);
++
++    unsafe extern "system" fn free_memory(
++        _: vk::Device,
++        _: vk::DeviceMemory,
++        _: *const vk::AllocationCallbacks<'_>,
++    ) {
++        FREED.fetch_add(1, Ordering::Relaxed);
++        if std::thread::current().name() == Some("memory-release-test-worker") {
++            WORKER_FREED.fetch_add(1, Ordering::Relaxed);
++        }
++    }
++
++    fn driver() -> ash::Device {
++        unsafe {
++            ash::Device::load_with(
++                |name| {
++                    if name.to_bytes() == b"vkFreeMemory" {
++                        free_memory as *const () as *const std::ffi::c_void
++                    } else {
++                        std::ptr::null()
++                    }
++                },
++                vk::Device::from_raw(1),
++            )
++        }
++    }
++
++    fn block(raw: u64, bytes: u64) -> Block {
++        Block {
++            memory: vk::DeviceMemory::from_raw(raw),
++            size: bytes,
++            mapped: None,
++            addresses: None,
++            imported: false,
++            pages: None,
++            view: None,
++            type_index: 0,
++        }
++    }
++
++    fn allocator() -> Memory {
++        let mut props = vk::PhysicalDeviceMemoryProperties {
++            memory_type_count: 1,
++            ..Default::default()
++        };
++        props.memory_types[0].property_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
++        Memory::new(&props, 1 << 30, false, true, Vec::new(), None, None)
++    }
++
++    #[test]
++    fn owned_release_is_bounded_and_runs_off_the_caller() {
++        let _serial = lock(&SERIAL);
++        FREED.store(0, Ordering::Relaxed);
++        WORKER_FREED.store(0, Ordering::Relaxed);
++        let driver = driver();
++        let mut memory = allocator();
++        unsafe {
++            assert!(memory
++                .let_go(&driver, block(1, 64 << 20), FreeCause::Dedicated, None)
++                .is_none());
++            assert!(memory
++                .let_go(&driver, block(2, 64 << 20), FreeCause::Dedicated, None)
++                .is_none());
++        }
++        assert_eq!(FREED.load(Ordering::Relaxed), 0);
++        assert_eq!(memory.census().empty_bytes, RETIRED_BYTES);
++        unsafe {
++            drop(memory.let_go(&driver, block(3, 1 << 20), FreeCause::Dedicated, None));
++        }
++        assert_eq!(
++            FREED.load(Ordering::Relaxed),
++            1,
++            "a full queue does not grow beyond its byte bound"
++        );
++        let memory = Arc::new(Mutex::new(memory));
++        let for_worker = Arc::clone(&memory);
++        let thread = crate::exit_guard::spawn(
++            std::thread::Builder::new().name("memory-release-test-worker".into()),
++            move || reap_retired(&for_worker, &driver),
++        )
++        .unwrap();
++        thread.join().unwrap();
++        assert_eq!(WORKER_FREED.load(Ordering::Relaxed), 2);
++        assert_eq!(lock(&memory).census().empty_bytes, 0);
++    }
++
++    #[test]
++    fn surplus_pooled_image_backing_can_be_reused() {
++        let _serial = lock(&SERIAL);
++        FREED.store(0, Ordering::Relaxed);
++        let driver = driver();
++        let mut memory = allocator();
++        let pool = (Holds::Images, 0);
++        for raw in 1..=3 {
++            let index =
++                memory
++                    .pool(pool.0, pool.1)
++                    .add(64 << 20, false, block(raw, 64 << 20), 64 << 20);
++            memory.release_range(&driver, pool, index, 0, 64 << 20, None);
++        }
++        assert_eq!(FREED.load(Ordering::Relaxed), 0);
++        assert_eq!(memory.spare.len(), 1);
++        let reused = memory.take_spare(&driver, pool, 64 << 20).unwrap();
++        assert_eq!(reused.memory.as_raw(), 3);
++        unsafe {
++            reused.release(&driver);
++        }
++        drop(memory.destroy(&driver));
++        assert_eq!(FREED.load(Ordering::Relaxed), 3);
++    }
++
++    #[test]
++    fn allocation_failure_reclaims_queued_backing_before_retry() {
++        let _serial = lock(&SERIAL);
++        FREED.store(0, Ordering::Relaxed);
++        let driver = driver();
++        let mut memory = allocator();
++        unsafe {
++            drop(memory.let_go(&driver, block(1, 64 << 20), FreeCause::Dedicated, None));
++        }
++        assert_eq!(FREED.load(Ordering::Relaxed), 0);
++        assert_eq!(memory.release_kept(&driver, 0), 1);
++        assert_eq!(FREED.load(Ordering::Relaxed), 1);
++        assert_eq!(memory.retiring_bytes.load(Ordering::Relaxed), 0);
++        assert_eq!(memory.retiring_count.load(Ordering::Relaxed), 0);
++        assert!(memory.retired.is_empty());
++        assert!(memory.destroy(&driver).is_empty());
++        assert_eq!(FREED.load(Ordering::Relaxed), 1);
++    }
++
++    #[test]
++    fn image_spares_age_and_give_room() {
++        let _serial = lock(&SERIAL);
++        FREED.store(0, Ordering::Relaxed);
++        let driver = driver();
++        let mut memory = allocator();
++        let now = Instant::now();
++        for raw in 1..=5 {
++            memory.keep_spare(&driver, (Holds::Images, 0), block(raw, 64 << 20), now);
++        }
++        assert_eq!(memory.spare.len(), 5);
++        assert_eq!(FREED.load(Ordering::Relaxed), 0);
++        let room = memory.take_spare_for_room((Holds::Images, 0), 32 << 20).expect("spare");
++        assert_eq!(room.size, 64 << 20);
++        assert!(memory.take_spare_for_room((Holds::Images, 1), 1).is_none());
++        assert!(memory.take_spare_for_room((Holds::Images, 0), 128 << 20).is_none());
++        memory.keep_spare(&driver, (Holds::Images, 0), room, now);
++        memory.age_spare(&driver, now + SPARE_FOR);
++        assert!(memory.spare.is_empty());
++        drop(memory.destroy(&driver));
++    }
++}
+--- a/crates/metal2vulkan-runtime/src/stage_trace.rs
++++ b/crates/metal2vulkan-runtime/src/stage_trace.rs
+@@ -62,6 +62,43 @@
+     SubmitStep = 16,
+     /// The scheduler's thread went to sleep (id 0, `arg`: slice in ms, | 0x8000 on the GPU).
+     SchedulerSleep = 20,
++    /// A memory operation began (`arg`: 1 foreground placement, 2 room keeper, 3 release).
++    MemoryBegin = 40,
++    /// Its pool (`arg`: memory type * 2 + 1 for images, + 0 for buffers).
++    MemoryPool = 41,
++    /// Its requested backing bytes in KiB.
++    MemoryBytes = 42,
++    /// Its pool's available contiguous range in KiB at the decision.
++    MemoryAvailable = 43,
++    /// Its Vulkan allocation ended (`arg`: 1 success, 0 refused).
++    MemoryAllocated = 44,
++    /// Existing backing was reused (`arg`: 1 pooled placement, 2 spare block).
++    MemoryReused = 45,
++    /// Its memory handle's low 32 bits.
++    MemoryHandleLow = 46,
++    /// Its memory handle's high 32 bits.
++    MemoryHandleHigh = 47,
++    /// Its backing was retained for reuse (`arg`: total spare bytes in KiB).
++    MemoryCached = 48,
++    /// Its physical release was queued (`arg`: pending bytes in KiB).
++    MemoryDeferred = 49,
++    /// Its physical release began.
++    MemoryFreeBegin = 50,
++    /// Its physical release ended.
++    MemoryFreeEnd = 51,
++    /// A release ran inline because the bounded queue was full.
++    MemoryQueueFull = 52,
++    /// Completion processing began.
++    CompleteBegin = 53,
++    /// Completion state and resource ownership were collected.
++    CompleteState = 54,
++    /// User completion handlers returned.
++    CompleteHandlers = 55,
++    /// Retained objects and runtime resources were released.
++    CompleteRetained = 56,
++    /// Completion gate and command-pool preparation ended.
++    CompleteEnd = 57,
++
+     /// Something woke the scheduler's thread (id 0, `arg`: 0 commit, 1 completion, 2 host).
+     SchedulerWake = 21,
+     /// The scheduler's thread resumed after its sleep (id 0, `arg`: 1 timed out).
+@@ -158,6 +195,8 @@
+ 
+ /// Record `stage` of `id` with `arg`, now, where the diagnostics are on ([`diagnostics`]).
+ pub(crate) fn mark(id: usize, stage: Stage, arg: u32) {
++    if matches!(stage, Stage::SchedulerSleep | Stage::SchedulerWake
++        | Stage::SchedulerResumed | Stage::PassBegin | Stage::PassEnd) { return; }
+     if TIMELINE.load(Ordering::Relaxed) == 0 && !diagnostics() {
+         return;
+     }

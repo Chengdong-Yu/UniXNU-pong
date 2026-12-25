@@ -1,0 +1,3 @@
+# The guarded PMGR call is patch context for UniXNU boot progress. It is disabled on Pong.
+sheng/sheng-platform-power.patch
+sheng/native-smp-secondary.patch

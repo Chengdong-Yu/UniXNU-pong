@@ -1,0 +1,33 @@
+--- a/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -1064,8 +1064,9 @@
+ 		    swapWord(swap, SWAP_ID), fSwapsShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)),
+ 		    swapWord(swap, SWAP_SURFACE(2)), swapWord(swap, SWAP_SURFACE(3)), set, swapWord(swap, SWAP_LAYERS_CLEARED));
+ 	}
+-	/* The firmware scanout is linear BGRA. Hand off only one full-size,
+-	 * unscaled layer; other layouts use CPU composition unless explicitly disabled.
++	/* The firmware scanout is linear BGRA. Hand off one full-workspace
++	 * layer for real GPU scaling/conversion; cropped or multilayer layouts
++	 * retain their existing composition/error path.
+ 	 * No CPU writes may race an outstanding GPU copy after a timeout. */
+ 	bool gpuFrame=false;
+ #if XNU_PONG_ADRENO_PLATFORM
+@@ -1078,14 +1079,14 @@
+ 	memcpy(destination,swap+SWAP_DEST(0),sizeof(destination));
+ 	if(surfacesReady && base && !swapWord(swap,SWAP_SURFACE(1)) && !swapWord(swap,SWAP_SURFACE(2)) &&
+ 	    !swapWord(swap,SWAP_SURFACE(3)) && (canDrawLinearBGRA(base)||canDrawLinearHalf(base)) &&
+-	    base->info.width>=fPanelWidth && base->info.height>=fPanelHeight &&
++	    base->info.width>=fWidth && base->info.height>=fHeight &&
+ 	    !source[0] && !source[1] && !destination[0] && !destination[1] &&
+-	    source[2]==(int32_t)fPanelWidth && source[3]==(int32_t)fPanelHeight &&
+-	    destination[2]==(int32_t)fPanelWidth && destination[3]==(int32_t)fPanelHeight) {
++	    source[2]==(int32_t)fWidth && source[3]==(int32_t)fHeight &&
++	    destination[2]==(int32_t)fWidth && destination[3]==(int32_t)fHeight) {
+ 		IOMemoryDescriptor *memory=base->client?base->client:base->memory;
+ 		size_t offset=(size_t)(base->pixels()-(base->client?base->kpixels:base->kbase));
+ 		beginGraphics();
+-		gpuFrame=pong_scanout_frame_format(memory,offset,base->info.bytesPerRow,fPanelWidth,fPanelHeight,canDrawLinearHalf(base)?2u:1u)==1;
++		gpuFrame=pong_scanout_frame_format(memory,offset,base->info.bytesPerRow,fWidth,fHeight,canDrawLinearHalf(base)?2u:1u)==1;
+         pongDisplayTrace(20,swapWord(swap,SWAP_ID),gpuFrame?4:8,swapWord(swap,SWAP_SURFACE(0)),fPanelWidth,fPanelHeight,base->info.bytesPerRow);
+ 	}
+ 	/* A delivered GPU copy whose completion is uncertain must never race a

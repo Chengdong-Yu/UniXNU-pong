@@ -1,0 +1,74 @@
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -303,6 +303,7 @@
+    struct vk_device vk;
+    struct tu_instance *instance;
+    void *darwin_retire; /* Darwin KMD's bounded deferred BO retirement state. */
++   bool darwin_connection_owned; /* this VkDevice acquired a shared native lease */
+ 
+    struct tu_queue *queues[TU_MAX_QUEUE_FAMILIES];
+    int queue_count[TU_MAX_QUEUE_FAMILIES];
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -111,6 +111,7 @@
+    ~darwin_connection_guard() { pthread_mutex_unlock(&darwin_connection_lock); }
+ };
+ static struct darwin_va darwin_process_va;
++static void darwin_reset_process_va(void);
+ static pthread_mutex_t darwin_process_va_lock = PTHREAD_MUTEX_INITIALIZER;
+ static uint64_t darwin_va_holes(void)
+ {
+@@ -341,6 +342,7 @@
+       IOServiceClose(dw.conn);
+       dw.conn = 0;
+       dw.open = false;
++      darwin_reset_process_va();
+    }
+ }
+ 
+@@ -501,6 +503,15 @@
+    rb_tree_remove(&va->size, &hole->by_size);
+    --va->holes;
+    free(hole);
++}
++
++static void darwin_reset_process_va(void)
++{
++   pthread_mutex_lock(&darwin_process_va_lock);
++   while (struct rb_node *node = rb_tree_first(&darwin_process_va.address))
++      darwin_va_del(&darwin_process_va, rb_node_data(struct darwin_va_hole, node, by_address));
++   darwin_process_va = {};
++   pthread_mutex_unlock(&darwin_process_va_lock);
+ }
+ 
+ /* Takes [at, at + size) out of a hole that contains it; what is left on either side stays free. */
+@@ -1565,14 +1576,17 @@
+     * must never replace/close the process connection beneath live BOs. */
+    VkResult opened = dw_open_connection(dev->physical_device->instance);
+    if (opened != VK_SUCCESS) return opened;
++   dev->darwin_connection_owned = true;
+    struct darwin_retire_state *retire = (struct darwin_retire_state *)
+       vk_zalloc(&dev->vk.alloc, sizeof(*retire), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+    if (!retire) {
++      dev->darwin_connection_owned = false;
+       dw_close_connection();
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+    if (pthread_mutex_init(&retire->lock, NULL)) {
+       vk_free(&dev->vk.alloc, retire);
++      dev->darwin_connection_owned = false;
+       dw_close_connection();
+       return vk_error(dev, VK_ERROR_INITIALIZATION_FAILED);
+    }
+@@ -1616,7 +1630,10 @@
+       dev->darwin_retire = NULL;
+    }
+    /* Only the last real enumeration/device lease closes the connection. */
+-   dw_close_connection();
++   if (dev->darwin_connection_owned) {
++      dev->darwin_connection_owned = false;
++      dw_close_connection();
++   }
+ }
+ 
+ static int

@@ -1,0 +1,221 @@
+diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -241,44 +241,146 @@
+  * code triggers an exception. This is copied to the second physical page
+  * during CPU bootstrap (see cpu.c).
+  */
++#if defined(ARM64_BOARD_CONFIG_PONG)
++// The loader initializes the board's reserved pmsg record before handoff.
++.macro pong_boot_record stage
++	MOV64 x0, 0x85400000
++	ldr w1, [x0, #12]
++	movz w2, #0x4f50
++	movk w2, #0x474e, lsl #16
++	cmp w1, w2
++	b.ne 96f
++	mov x1, #\stage
++	str x1, [x0, #24]
++	dsb sy
++96:
++.endmacro
++#endif
++
+ 	.align 12, 0
+ 	.global	EXT(LowExceptionVectorBase)
+ LEXT(LowExceptionVectorBase)
+ 	/* EL1 SP 0 */
+-	b		.
+-	.align	7
+-	b		.
+-	.align	7
+-	b		.
+-	.align	7
+-	b		.
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	b Lpong_boot_exception
++#else
++	b .
++#endif
++	.align	7
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	b Lpong_boot_exception
++#else
++	b .
++#endif
++	.align	7
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	b Lpong_boot_exception
++#else
++	b .
++#endif
++	.align	7
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	b Lpong_boot_exception
++#else
++	b .
++#endif
+ 	/* EL1 SP1 */
+ 	.align	7
+-	b		.
+-	.align	7
+-	b		.
+-	.align	7
+-	b		.
+-	.align	7
+-	b		.
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	b Lpong_boot_exception
++#else
++	b .
++#endif
++	.align	7
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	b Lpong_boot_exception
++#else
++	b .
++#endif
++	.align	7
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	b Lpong_boot_exception
++#else
++	b .
++#endif
++	.align	7
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	b Lpong_boot_exception
++#else
++	b .
++#endif
+ 	/* EL0 64 */
+ 	.align	7
+-	b		.
+-	.align	7
+-	b		.
+-	.align	7
+-	b		.
+-	.align	7
+-	b		.
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	b Lpong_boot_exception
++#else
++	b .
++#endif
++	.align	7
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	b Lpong_boot_exception
++#else
++	b .
++#endif
++	.align	7
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	b Lpong_boot_exception
++#else
++	b .
++#endif
++	.align	7
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	b Lpong_boot_exception
++#else
++	b .
++#endif
+ 	/* EL0 32 */
+ 	.align	7
+-	b		.
+-	.align	7
+-	b		.
+-	.align	7
+-	b		.
+-	.align	7
+-	b		.
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	b Lpong_boot_exception
++#else
++	b .
++#endif
++	.align	7
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	b Lpong_boot_exception
++#else
++	b .
++#endif
++	.align	7
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	b Lpong_boot_exception
++#else
++	b .
++#endif
++	.align	7
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	b Lpong_boot_exception
++#else
++	b .
++#endif
++#if defined(ARM64_BOARD_CONFIG_PONG)
++Lpong_boot_exception:
++	mrs x0, SCTLR_EL1
++	tbnz x0, #0, 98f
++	MOV64 x0, 0x85400000
++	ldr w1, [x0, #12]
++	movz w2, #0x4f50
++	movk w2, #0x474e, lsl #16
++	cmp w1, w2
++	b.ne 98f
++	mrs x1, ESR_EL1
++	mrs x2, ELR_EL1
++	stp x1, x2, [x0, #32]
++	mrs x1, FAR_EL1
++	mrs x2, SPSR_EL1
++	stp x1, x2, [x0, #48]
++	dsb sy
++98:
++	// Preserve the pre-existing fatal exception behavior.
++	b 98b
++#endif
++
+ 	.align 12, 0
+ 
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
+@@ -474,7 +576,9 @@
+ LEXT(start_first_cpu)
+ 
+ 	// Unlock the core for debugging
++#if !defined(ARM64_BOARD_CONFIG_PONG)
+ 	msr		OSLAR_EL1, xzr
++#endif
+ 	msr		DAIFSet, #(DAIFSC_ALL)				// Disable all interrupts
+ 
+ 	mov		x20, x0
+@@ -484,6 +588,10 @@
+ 	adrp	x0, EXT(LowExceptionVectorBase)@page
+ 	add		x0, x0, EXT(LowExceptionVectorBase)@pageoff
+ 	MSR_VBAR_EL1_X0
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	isb
++	pong_boot_record 4
++#endif
+ 
+ 
+ 	// Get the kernel memory parameters from the boot args
+@@ -632,6 +740,9 @@
+ 	// the early debugger rather than corrupting memory or forging a map.
+ 	b Lbootstrap_tables_exhausted
+ Lbootstrap_tables_ready:
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	pong_boot_record 5
++#endif
+ 	/* Ensure TTEs are visible */
+ 	dsb		ish
+ 
+@@ -759,6 +870,11 @@
+ 	PAC_INIT_KEY_STATE tmp=x0, tmp2=x1
+ #endif /* HAS_APPLE_PAC */
+ 
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	cbnz x21, 97f
++	pong_boot_record 6
++97:
++#endif
+ 	// Enable caches, MMU, ROP and JOP
+ 	MOV64   x0, SCTLR_EL1_DEFAULT
+ 	MSR_SCTLR_EL1_X0

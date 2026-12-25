@@ -1,0 +1,79 @@
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -1,3 +1,5 @@
++extern "C" bool pong_mac_adreno_fence_required(void);
++
+ #define NATIVE_GPU_TRACE_OPTIONAL
+ #include "NativeGpuTrace.h"
+ #include "NativeLegacyRequest.h"
+@@ -300,19 +302,27 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     bool fenceCaptured=false,fenceSlow=false;
+     IOTimerEventSource *fenceTimer=nullptr;
+     bool directOn=false,directBoot=true;
+     static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;
++    void startFenceTimer() {
++        if(!primary || !bootMapping || fenceTimer)return;
++        IOWorkLoop *loop=getWorkLoop();
++        if(!loop)return;
++        IOTimerEventSource *timer=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired);
++        if(!timer)return;
++        if(loop->addEventSource(timer)!=kIOReturnSuccess){timer->release();return;}
++        fenceTimer=timer;
++    }
+     void startDirect() {
+         unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
+-        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;
++        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary || !fenceTimer)return;
+         IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);
+         mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
+         if(memory)memory->release();
+         directPages=static_cast<uint64_t *>(IOMallocData(8192*sizeof(uint64_t)));
+         IOWorkLoop *loop=getWorkLoop();
+         latchTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::latchFired):nullptr;
+-        fenceTimer=loop?IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::fenceFired):nullptr;
+-        if(!mdpMap || !directPages || !latchTimer || !fenceTimer || loop->addEventSource(fenceTimer)!=kIOReturnSuccess || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {
+-            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);
++        if(!mdpMap || !directPages || !latchTimer || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {
++            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);
+             if(directPages){IOFreeData(directPages,8192*sizeof(uint64_t));directPages=nullptr;}
+             return;
+         }
+@@ -508,5 +518,6 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     bool start(IOService *provider) override {
+         if(!startDisplay(provider))return false;
+         publishOneLayer();
++        startFenceTimer();
+         startVsync();startDirect();return true;
+     }
+@@ -650,5 +661,12 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+             native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
+         }
++        if(!directOn && pong_mac_adreno_fence_required()) {
++            if(!fenceTimer) {
++                native_legacy_transfer_observed(kIOReturnNotReady,request,0);
++                return;
++            }
++            if(!gpuWrote(request)) {transferred=true;return;}
++        }
+         // The diagnostic renderer repaints the page over the scanout until it is told the system owns the display; the GPU path needs that as much
+         // as the CPU copy (int-093: accepted swaps were GPU-copied under a page that kept drawing).
+         if(!gpuBypass) {
+@@ -900,5 +918,2 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+ #endif
+-#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+-    bool consoleReleased=false;
+-#endif
+     bool validateSwap(const OriginalLegacySwapRequest *request) override {
+@@ -956,11 +971,5 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         }
+         if(accepted){
+-            // The OS's compositor now owns the panel: the kernel console stops drawing into the framebuffer and stays on the serial
+-            // console, as IOFramebuffer does when the window server takes a Mac's display over. With vc-text=1 (text console on the
+-            // boot framebuffer), console lines kept landing over the compositor's frames (macOS run35).
+-#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
+-            if(!consoleReleased){consoleReleased=true;PE_initialize_console(nullptr,kPEDisableScreen);}
+-#endif
+             addValidated(request);stat(0);note(1,-1,request);const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;}
+         else removeValidated(request);
+         native_legacy_swap_validation_observed(accepted,reason,request,surface);return accepted;

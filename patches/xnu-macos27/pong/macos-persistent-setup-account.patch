@@ -1,0 +1,22 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -10601,8 +10601,18 @@ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
+ 		native_owner_macos_volume_group(
+ 		    sys_mount != NULL ? vfs_statfs(sys_mount)->f_mntfromname : NULL,
+ 		    base_mount != NULL ? vfs_statfs(base_mount)->f_mntfromname : NULL,
+ 		    vfs_statfs(data_mount)->f_mntfromname);
+ 	}
++#if defined(PONG_MACOS_PROVISION_ACCOUNT)
++	if (!error) {
++		extern void pong_macos_setup_account(proc_t, user_addr_t, vnode_t);
++		pong_macos_setup_account(p, scratch, data_root);
++	}
++#endif
++	if (!error) {
++		extern void pong_macos_launchd_policy(proc_t, user_addr_t, vnode_t);
++		pong_macos_launchd_policy(p, scratch, data_root);
++	}
+ 	if (!error) native_owner_macos_hardware_volume(p, scratch);
+ 	if (!error) native_owner_macos_vm_volume(p, scratch);
+ 	if (!error) native_owner_macos_cryptex_view(p, scratch);

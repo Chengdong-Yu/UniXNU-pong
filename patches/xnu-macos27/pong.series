@@ -1,0 +1,46 @@
+# Pong board adaptations on the UniXNU xnu-12377 macOS baseline.
+pong/stock-system-policy.patch
+pong/sm8475-machine-flags.patch
+pong/native-requested-recovery-sync.patch
+pong/xcrun-path.patch
+pong/macos-software-aes-start.patch
+pong/macos-remove-unowned-exit-trace.patch
+sheng/sheng-platform-sleep.patch
+pong/macos-physical-buttons-start.patch
+pong/macos-gop-start.patch
+pong/macos-usb-console.patch
+pong/macos-usb-power-queue-evidence.patch
+pong/macos-pm-active-event-sources.patch
+pong/macos-interrupt-event-source-active.patch
+pong/macos-usb-host-port-callbacks.patch
+pong/macos-bootstrap-handoff.patch
+pong/macos-bootstrap-mmu-record.patch
+pong/macos-early-console-handoff.patch
+pong/macos-native-console-evidence.patch
+pong/macos-early-sync-ramoops.patch
+pong/macos-persistent-startup-checkpoints.patch
+pong/macos-virtual-timer-only.patch
+pong/macos-linux-iig-ptrauth.patch
+pong/macos-panic-recovery.patch
+pong/macos-zone-exhaustion-evidence.patch
+pong/macos-kernel-text-policy.patch
+pong/macos-apfs-boot-evidence.patch
+pong/macos-volatile-data-sysctl.patch
+pong/macos-persistent-setup-account.patch
+pong/macos-pid1-startup-checkpoints.patch
+pong/macos-pid1-user-handoff.patch
+pong/macos-shared-cache-startup.patch
+pong/macos-native-watchdog-start.patch
+pong/macos-ui-startup-evidence.patch
+pong/macos-reset-evidence.patch
+pong/macos-network-start.patch
+pong/macos-display-method-evidence.patch
+# superseded by UniXNU 6a8a363 (34 pages): pong/macos-bootstrap-10g-window.patch
+pong/macos-serial-reboot.patch
+# removed in fix24: pong/macos-webkit-gpu-evidence.patch
+pong/macos-gpu-bundle-stale-dylib-cleanup.patch
+pong/macos-stage12-diag.patch
+pong/pe-nested-panic-null-info.patch
+pong/macos-panic-bt.patch
+pong/macos-ws-abort-diag.patch
+pong/macos-bluetooth-runtime.patch

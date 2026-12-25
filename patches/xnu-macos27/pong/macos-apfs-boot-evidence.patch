@@ -1,0 +1,114 @@
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -353,6 +353,9 @@
+ extern int vsnprintf(char *, size_t, const char *, va_list) __printflike(3, 0);
++extern unsigned int pong_mac_usb_snapshot(volatile char *, unsigned int)
++    __attribute__((weak_import));
+ 
+ static uintptr_t pong_log_base;
++static uintptr_t pong_console_base;
+ static unsigned int pong_log_bytes = 52;
+ static unsigned int pong_log_busy;
+ static unsigned int pong_log_panicked;
+@@ -519,6 +522,25 @@ pong_boot_panic_recorded(void)
+ 	return __atomic_load_n(&pong_log_panic_written, __ATOMIC_ACQUIRE) != 0;
+ }
+ 
++static void
++pong_recovery_save_console(void)
++{
++	const uintptr_t base = pong_console_base;
++	if (!base || &pong_mac_usb_snapshot == NULL) {
++		return;
++	}
++	const unsigned int count = pong_mac_usb_snapshot((volatile char *)(base + 12), 256 * 1024);
++	if (count == 0) {
++		return;
++	}
++	CleanPoC_DcacheRegion(base + 12, count);
++	volatile uint32_t *header = (volatile uint32_t *)base;
++	header[1] = count;
++	header[2] = count;
++	header[0] = 0x43474244;
++	CleanPoC_DcacheRegion(base, 12);
++}
++
+ void
+ pong_panic_recover(void)
+ {
+@@ -528,6 +550,7 @@ pong_panic_recover(void)
+ 		return;
+ 	}
+ 
++	pong_recovery_save_console();
+ 	uint8_t before, after;
+ 	if (!pong_recovery_read_cell(&before)) {
+ 		pong_boot_append("PONG rec: ", "SDAM read failed", 4096 - 12);
+@@ -833,6 +856,7 @@ arm_init(
+ 			__atomic_store_n(&pong_log_base, (uintptr_t)pong_boot_record, __ATOMIC_RELEASE);
+ 			pong_boot_checkpoint("arm_vm_init returned");
+ 			if (pong_recovery_prepare()) {
++				pong_console_base = ml_io_map_wcomb(0x85200000, 0x41000);
+ 				pong_boot_checkpoint("panic-to-REC ready");
+ 			} else {
+ 				pong_boot_checkpoint("panic-to-REC unavailable");
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1,4 +1,7 @@
+ #include <kern/boot_progress.h>
++#if defined(__arm64__)
++#include <pexpert/arm64/board_config.h>
++#endif
+ /*
+  * Copyright (c) 2000-2016 Apple Inc. All rights reserved.
+  *
+@@ -2048,6 +2051,19 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
+ 	    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0,
+ 	    p->p_exit_reason ? p->p_exit_reason->osr_code : 0);
+ 
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	const char *name = proc_best_name(p);
++	if (WTERMSIG(rv) &&
++	    (strcmp(name, "mount") == 0 || strcmp(name, "mount_apfs") == 0 ||
++	    strcmp(name, "apfs_boot_util") == 0)) {
++		os_reason_t reason = p->p_exit_reason;
++		const char *description = reason ? exit_reason_get_string_desc(reason) : NULL;
++		printf("PONG APFS: %s[%d] signal=%d namespace=%u code=%#llx reason=%.120s\n",
++		    name, proc_getpid(p), WTERMSIG(rv), reason ? reason->osr_namespace : 0,
++		    reason ? reason->osr_code : 0, description ? description : "");
++	}
++#endif
++
+ 	if (p->p_crash_behavior != 0 || p == initproc) {
+ 		proc_handle_critical_exit(p, rv);
+ 	}
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -1,4 +1,10 @@
+ #include <kern/boot_progress.h>
++#if defined(__arm64__)
++#include <pexpert/arm64/board_config.h>
++#endif
++#if defined(ARM64_BOARD_CONFIG_PONG) && !CONFIG_SPTM
++extern void pong_boot_checkpoint(const char *);
++#endif
+ /*
+  * Copyright (c) 2000-2020 Apple Inc. All rights reserved.
+  *
+@@ -9737,6 +9743,13 @@ load_init_program(proc_t p)
+ #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+ 	(void)native_owner_data_prepare;
+ 	int data_error = native_owner_macos_data_prepare(p, (user_addr_t)scratch_addr);
++#if defined(ARM64_BOARD_CONFIG_PONG) && !CONFIG_SPTM
++	char data_status[128];
++	snprintf(data_status, sizeof(data_status),
++	    "macOS Data stage=%d error=%d Hardware status=%d device=%.32s",
++	    native_owner_data_stage, data_error, native_owner_hardware_volume_status, native_owner_data_device_path);
++	pong_boot_checkpoint(data_status);
++#endif
+ #else
+ 	int data_error = native_owner_data_prepare(p, (user_addr_t)scratch_addr);
+ #endif

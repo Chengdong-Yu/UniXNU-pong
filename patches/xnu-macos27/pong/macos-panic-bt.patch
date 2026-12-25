@@ -1,0 +1,69 @@
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -538,16 +538,65 @@
+ 	    __atomic_exchange_n(&pong_log_panicked, 1, __ATOMIC_ACQUIRE)) {
+ 		return;
+ 	}
+-	char message[1024];
++	static char bt[320];
++	unsigned int bpos = 0;
++	uintptr_t fp = (uintptr_t)__builtin_frame_address(0);
++	for (unsigned int frame = 0; frame < 16 && bpos + 20 < sizeof(bt); ++frame) {
++		if (!fp || (fp & 7) || fp < 0xfffffff000000000ULL || fp >= 0xffffffffffff0000ULL) {
++			break;
++		}
++		const uintptr_t *pair = (const uintptr_t *)fp;
++		uintptr_t next = pair[0];
++		uintptr_t ret = pair[1];
++		__asm__ volatile("xpaci %0" : "+r"(ret));
++		if (bpos) {
++			bt[bpos++] = ' ';
++		}
++		const char hex[] = "0123456789abcdef";
++		/* Print low 32 bits relative to 0xfffffff000000000 if in kernel range, else full 64-bit */
++		if ((ret & 0xffffffff00000000ULL) == 0xfffffff000000000ULL) {
++			for (int sh = 28; sh >= 0; sh -= 4) {
++				bt[bpos++] = hex[(ret >> sh) & 0xf];
++			}
++		} else {
++			for (int sh = 60; sh >= 0; sh -= 4) {
++				bt[bpos++] = hex[(ret >> sh) & 0xf];
++			}
++		}
++		if (next <= fp || next - fp > 0x10000) {
++			break;
++		}
++		fp = next;
++	}
++	bt[bpos] = '\0';
++	(void)pong_boot_append("PONG bt: ", bt, 4096 - 12 - 96);
++	static char message[512];
+ 	va_list copy;
+ 	va_copy(copy, *args);
+ 	vsnprintf(message, sizeof(message), format, copy);
+ 	va_end(copy);
++	/* Truncate register dump if present so panic reason fits before console tail */
++	for (unsigned int i = 0; message[i]; ++i) {
++		if (message[i] == '\n') {
++			message[i] = '\0';
++			break;
++		}
++	}
+ 	if (pong_boot_append("PONG panic: ", message, 4096 - 12 - 96)) {
+ 		__atomic_store_n(&pong_log_panic_written, 1, __ATOMIC_RELEASE);
+ 	} else {
+ 		__atomic_store_n(&pong_log_panicked, 0, __ATOMIC_RELEASE);
+ 	}
++	if (&pong_mac_usb_snapshot != NULL) {
++		static char con_tail[1200];
++		unsigned int n = pong_mac_usb_snapshot(con_tail, sizeof(con_tail) - 1);
++		if (n > 0) {
++			con_tail[n < sizeof(con_tail) ? n : sizeof(con_tail) - 1] = '\0';
++			(void)pong_boot_append("PONG con:\n", con_tail, 4096 - 12);
++		}
++	}
++	/* Recover straight to OrangeFox before DebuggerHaltOtherCores can deadlock under smp=1 */
++	pong_panic_recover();
+ }
+ 
+ bool

@@ -1,0 +1,252 @@
+diff --git a/NativeRamBlock.cpp b/NativeRamBlock.cpp
+--- a/NativeRamBlock.cpp
++++ b/NativeRamBlock.cpp
+@@ -21,6 +21,7 @@
+ #include "SparseDisk.h"
+ #include "PersistOverlay.h"
+ #include "DirectDisk.h"
++#include "PongDataScratch.h"
+ 
+ extern "C" {
+ extern unsigned long gPhysBase, gPhysSize;
+@@ -68,6 +69,15 @@
+                   native_data_persist_present = 0;
+ }
+ 
++static bool pong_data_scratch_active;
++extern "C" void pong_boot_checkpoint(const char *) __attribute__((weak_import));
++
++extern "C" bool
++pong_data_is_volatile(void)
++{
++  return __atomic_load_n(&pong_data_scratch_active, __ATOMIC_ACQUIRE);
++}
++
+ class NativeRamBlock : public IOBlockStorageDevice {
+   OSDeclareDefaultStructors(NativeRamBlock)
+   IOLock *gate = nullptr;
+@@ -80,6 +90,8 @@
+   SeedDisk big = {};
+   bool isBig = false;
+   uint8_t seedHash[32] = {};
++  PongDataScratch scratch;
++  bool scratchLimitReported = false;
+   persist::Overlay overlay;
+   uint8_t *overlayBits = nullptr, *stage = nullptr;   // stage: kStagePages pages, one write or read run
+   static constexpr uint32_t kStagePages = 64;
+@@ -261,9 +273,19 @@
+         overlayBits = static_cast<uint8_t *>(IOMallocZero(bb * persist::kBlock));
+         stage = static_cast<uint8_t *>(IOMallocZero(kStagePages * persist::kBlock));
+         StoreOps ops;
+-        persist::Open result = overlayBits && stage ? overlay.open(ops, pages, seedHash, mode == 1, overlayBits, discardRequested())
+-                                                          : persist::Open::Failed;
++        uint32_t blankRequested = 0;
++        const bool initializeBlank = isBig && mode == 2 &&
++            PE_parse_boot_argn("pong_data_init_blank", &blankRequested, sizeof(blankRequested)) &&
++            blankRequested == 1;
++        persist::Open result = overlayBits && stage ?
++            overlay.open(ops, pages, seedHash, mode == 1, overlayBits, discardRequested(), initializeBlank) :
++            persist::Open::Failed;
+         native_data_persist_header = static_cast<uint32_t>(overlay.header);
++        if (&pong_boot_checkpoint) {
++          if (result == persist::Open::Fresh) pong_boot_checkpoint("Pong Data: UFS overlay initialized");
++          if (result == persist::Open::Resumed) pong_boot_checkpoint("Pong Data: UFS overlay resumed");
++          if (result == persist::Open::Failed) pong_boot_checkpoint("Pong Data: UFS overlay failed");
++        }
+         if (result == persist::Open::Failed) {
+           native_data_persist_state = 4;
+           overlay.active = false;
+@@ -274,6 +296,16 @@
+           overlay.active = false;
+           IOLog("NativeRamBlock: the persistent store holds no Data of this seed (header %d); kept, Data runs from the seed: "
+                 "use Install and boot to start it over\n", overlay.header);
++          uint32_t enabled = 0;
++          if (isBig && overlay.header == 1 &&
++              PE_parse_boot_argn("pong_data_scratch", &enabled, sizeof(enabled)) && enabled == 1) {
++            scratch.pages = static_cast<PongDataScratch::Page *>(IOMallocZero(PongDataScratch::TableBytes));
++            if (scratch.pages) {
++              setProperty("PongVolatileData", kOSBooleanTrue);
++              __atomic_store_n(&pong_data_scratch_active, true, __ATOMIC_RELEASE);
++              IOLog("NativeRamBlock: Data writes use a 128 MiB volatile overlay\n");
++            }
++          }
+         } else if (result == persist::Open::Fresh) {
+           native_data_persist_state = 3;
+           direct = mode == 2;
+@@ -507,6 +539,33 @@
+     completion->action(completion->target, completion->parameter, result, done);
+     return kIOReturnSuccess;
+   }
++  if (scratch.pages) {
++    struct Operations {
++      IOMemoryDescriptor *buffer;
++      uint8_t *allocate() { return static_cast<uint8_t *>(IOMallocData(4096)); }
++      uint64_t read(uint64_t offset, void *data, uint64_t length) { return buffer->readBytes(offset, data, length); }
++      uint64_t copy(uint64_t offset, const void *data, uint64_t length) { return buffer->writeBytes(offset, data, length); }
++    } ops{buffer};
++    const bool write = buffer->getDirection() == kIODirectionOut;
++    bool noMemory = false;
++    const uint64_t done = scratch.transfer(big, write, block * 512, bytes, ops, noMemory);
++    IOReturn result = kIOReturnSuccess;
++    if (done != bytes) {
++      const bool atCapacity = noMemory && scratch.count == PongDataScratch::PageLimit;
++      result = atCapacity ? kIOReturnNoSpace : noMemory ? kIOReturnNoMemory : kIOReturnIOError;
++      if (atCapacity && !scratchLimitReported) {
++        scratchLimitReported = true;
++        if (&pong_boot_checkpoint) pong_boot_checkpoint("Pong Data: volatile overlay full");
++        IOLog("Pong Data: volatile overlay reached %u pages\n", scratch.count);
++      }
++      __atomic_fetch_add(&native_ram_block_failures, 1, __ATOMIC_RELAXED);
++    }
++    native_ram_block_resident_bytes = big.resident + scratch.count * 4096ULL + PongDataScratch::TableBytes;
++    __atomic_fetch_add(write ? &native_ram_block_writes : &native_ram_block_reads, 1, __ATOMIC_RELAXED);
++    IOLockUnlock(gate);
++    completion->action(completion->target, completion->parameter, result, done);
++    return kIOReturnSuccess;
++  }
+   uint64_t actual;bool noMemory=false;
+   if(isBig && !direct) {
+     // Before the store is attached (APFS probes the disk for its volume UUID long before the kernel asks for the Data volume, which is what
+@@ -654,9 +713,18 @@
+ 
+ void NativeRamBlock::free()
+ {
++  if (scratch.pages) {
++    for (unsigned index = 0; index < PongDataScratch::SlotCount; ++index) {
++      if (scratch.pages[index].bytes) IOFreeData(scratch.pages[index].bytes, 4096);
++    }
++    IOFree(scratch.pages, PongDataScratch::TableBytes);
++    scratch = {};
++    __atomic_store_n(&pong_data_scratch_active, false, __ATOMIC_RELEASE);
++  }
++
+   if (flushCall) { thread_call_cancel_wait(flushCall); thread_call_free(flushCall); flushCall = nullptr; }
+   if (dirtyBits) { IOFree(dirtyBits, dirtyBytes); dirtyBits = nullptr; dirtyBytes = 0; overlay.dirty = nullptr; }
+-  if (overlayBits) { IOFree(overlayBits, persist::bitmapBlocks(sparse.bytes / 4096) * persist::kBlock); overlayBits = nullptr; }
++  if (overlayBits) { IOFree(overlayBits, persist::bitmapBlocks((isBig ? big.bytes : sparse.bytes) / 4096) * persist::kBlock); overlayBits = nullptr; }
+   for (unsigned k = 1; k < stageCount; ++k) { IOFree(stagePool[k], kStagePages * persist::kBlock); stagePool[k] = nullptr; }
+   stageCount = 0;
+   if (stage) { IOFree(stage, kStagePages * persist::kBlock); stage = nullptr; }
+@@ -680,10 +748,12 @@
+   IOBlockStorageDevice::free();
+ }
+ 
+-static int selectVolumeSeed(const char *uuid, dev_t *device, char *path, size_t size,
++enum class VolumeSeedMatch { Pending, Rejected, Ready };
++
++static VolumeSeedMatch selectVolumeSeed(const char *uuid, dev_t *device, char *path, size_t size,
+     uint64_t *seedBase,uint64_t *seedBytes,uint8_t seedDigest[32])
+ {
+-  if (!uuid || strlen(uuid) != 36 || !device || !path || size < 6) return 0;
++  if (!uuid || strlen(uuid) != 36 || !device || !path || size < 6) return VolumeSeedMatch::Rejected;
+   *device = NODEV;
+   path[0] = 0;
+   OSDictionary *matching = IOService::serviceMatching("IOMedia");
+@@ -691,14 +761,15 @@
+   OSString *wanted = OSString::withCString(uuid);
+   if (!matching || !properties || !wanted) {
+     OSSafeReleaseNULL(wanted); OSSafeReleaseNULL(properties); OSSafeReleaseNULL(matching);
+-    return 0;
++    return VolumeSeedMatch::Rejected;
+   }
+   bool ready = properties->setObject("UUID", wanted) && matching->setObject("IOPropertyMatch", properties);
+   wanted->release(); properties->release();
+   OSIterator *iterator = ready ? IOService::getMatchingServices(matching) : nullptr;
+   matching->release();
+-  if (!iterator) return 0;
+-  bool selected = false;
++  if (!ready) return VolumeSeedMatch::Rejected;
++  if (!iterator) return VolumeSeedMatch::Pending;
++  OSSharedPtr<NativeRamBlock> selected;
+   unsigned matches = 0;
+   dev_t candidate = NODEV;
+   char candidatePath[64] = {};
+@@ -706,7 +777,7 @@
+   while (OSObject *object = iterator->getNextObject()) {
+     IOService *media = OSDynamicCast(IOService, object);
+     if (!media) continue;
+-    if (++matches != 1) { selected = false; break; }
++    if (++matches != 1) break;
+     OSString *identity = OSDynamicCast(OSString, media->getProperty("UUID"));
+     OSString *name = OSDynamicCast(OSString, media->getProperty(kIOBSDNameKey));
+     OSNumber *mjr = OSDynamicCast(OSNumber, media->getProperty(kIOBSDMajorKey));
+@@ -718,26 +789,26 @@
+     for (IOService *provider = media; provider && depth++ < 64; provider = provider->getProvider()) {
+       NativeRamBlock *ram = OSDynamicCast(NativeRamBlock, provider);
+       if (!ram) continue;
+-      ram->attachStore();
+-      if (!ram->seedInfo(&base,&bytes,hash)) continue;
++      selected = OSSharedPtr<NativeRamBlock>(ram, OSRetain);
+       candidate = static_cast<dev_t>(makedev(mjr->unsigned32BitValue(), mnr->unsigned32BitValue()));
+       snprintf(candidatePath, sizeof(candidatePath), "/dev/%s", name->getCStringNoCopy());
+-      selected = true;
+       break;
+     }
+   }
+   iterator->release();
+-  if (!selected || matches != 1) return 0;
++  if (matches > 1) return VolumeSeedMatch::Rejected;
++  if (!selected || !selected->seedInfo(&base,&bytes,hash)) return VolumeSeedMatch::Pending;
++  selected->attachStore();
+   *device = candidate;
+   strlcpy(path, candidatePath, size);
+   if(seedBase)*seedBase=base;
+   if(seedBytes)*seedBytes=bytes;
+   if(seedDigest)memcpy(seedDigest,hash,32);
+-  return 1;
++  return VolumeSeedMatch::Ready;
+ }
+ 
+ extern "C" int native_ram_block_volume_device(const char *uuid,dev_t *device,char *path,size_t size) {
+-  return selectVolumeSeed(uuid,device,path,size,nullptr,nullptr,nullptr);
++  return selectVolumeSeed(uuid,device,path,size,nullptr,nullptr,nullptr) == VolumeSeedMatch::Ready;
+ }
+ // The GPU addon the loader placed after the trust caches (/chosen/memory-map/GpuAddon, scripts/make-gpu-addon.py), for the kernel's
+ // boot-time addon install (kern_exec.c). Boot memory, like the seed: never freed here. Returns 0 without one.
+@@ -764,5 +835,15 @@
+     uint64_t *base,uint64_t *bytes,uint8_t digest[32]) {
+   if(!base || !bytes || !digest)return 0;
+   *base=0;*bytes=0;memset(digest,0,32);
+-  return selectVolumeSeed(uuid,device,path,size,base,bytes,digest);
++  uint64_t deadline;
++  clock_interval_to_deadline(5, kSecondScale, &deadline);
++  VolumeSeedMatch match = selectVolumeSeed(uuid,device,path,size,base,bytes,digest);
++  while (match == VolumeSeedMatch::Pending && mach_absolute_time() < deadline) {
++    IOSleep(50);
++    match = selectVolumeSeed(uuid,device,path,size,base,bytes,digest);
++  }
++  if (match == VolumeSeedMatch::Pending && &pong_boot_checkpoint) {
++    pong_boot_checkpoint("Pong Data FAIL: UUID or BSD media publication timed out");
++  }
++  return match == VolumeSeedMatch::Ready;
+ }
+diff --git a/PersistOverlay.h b/PersistOverlay.h
+--- a/PersistOverlay.h
++++ b/PersistOverlay.h
+@@ -87,7 +87,8 @@
+   // `readOnly`: never write; a stale or blank window is reported (Blank) and left alone. Otherwise a window without this seed's
+   // overlay is initialised only with `reset` (bitmap first, header last, so a tear leaves no valid header), and kept as it is
+   // without (Kept). `reset` also drops this seed's own overlay.
+-  template <class Ops> Open open (Ops &ops, uint64_t pageCount, const uint8_t seed[32], bool ro, uint8_t *bits, bool reset = false)
++  template <class Ops> Open open (Ops &ops, uint64_t pageCount, const uint8_t seed[32], bool ro, uint8_t *bits,
++                                  bool reset = false, bool initializeBlank = false)
+   {
+     pages = pageCount; bitmap = bits; readOnly = ro; present = 0; active = false;
+     uint64_t bb = bitmapBlocks (pages);
+@@ -105,6 +106,16 @@
+       active = true;
+       return Open::Resumed;
+     }
++    if (!ro && !reset && initializeBlank && header == 1) {
++      static const uint8_t zero[kBlock] = {};
++      if (!memcmp (block, zero, kBlock)) {
++        if (!ops.read (1, static_cast<uint32_t> (bb), bitmap)) return Open::Failed;
++        reset = true;
++        for (uint64_t at = 0; at < bb; ++at) {
++          if (memcmp (bitmap + at * kBlock, zero, kBlock)) { reset = false; break; }
++        }
++      }
++    }
+     memset (bitmap, 0, bb * kBlock);
+     if (ro) return Open::Blank;
+     if (!reset) return Open::Kept;

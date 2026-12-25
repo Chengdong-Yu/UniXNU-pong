@@ -1,0 +1,25 @@
+# 22G100背光初始化与真实GPU呈现
+
+181已实际越过arm64e共享缓存、persona、launchd_cache_loader，原生系统服务启动且USB Mux/lockdownd正常响应。SIGBUS初始化panic消失。实际backboardd崩溃报告重复指向CoreBrightness的_DisplaySliderToLogicalBrightnessInternal+276，读取空曲线；调用来自DisplayCreateWithCapabilitiesAndID初始化。SpringBoard随backboardd重启，不等于GPU未接入。
+
+日志确认A730 PAS13、CP非安全切换、真实fence、IRQ332、IOAcceleratorES和NativeAdreno runtime发布成功。Metal用户态仍须等compositor存活才能实际提交，不能仅以注册记录声称界面完成。
+
+此前iPadOS18的空曲线修补在nativephone中被整体排除，这里按本版重新适配：只在真实PongNT37705背光服务存在、CoreBrightness实际UUID6a9f2674-fade-347f-9fb2-6f21bac1e86e、准确入口指令和可执行范围都匹配时安装。22G100函数入口0x14b8e0含PACIBSP；本版内置营销曲线位于0x1c7514，值5/140/400。初始空曲线时使用同版软件默认插值，真实曲线出现后调用原函数。该曲线不是Pong校准测量，不伪造面板光度数据。
+
+arm64e绝对BR使用真实去签名代码地址；对原函数trampoline使用签名函数指针，复制原PAC prologue，返回地址仍由原生认证。旧22H374 UUID/入口保持独立，不将旧Apple偏移换版本号套用。无全局dyld拦截、无异常吞噬或伪GPU完成。
+
+本轮复用181相同kernel/boot及已配置panic后REC路径，仅更新本机编译的UI库。保存当前guestOS后跟踪并写入改动bands；128GBData、SystemOS和用户关闭锁屏音效的偏好保持。
+
+## 串口证据
+
+181串口真实返回accepted，pmsg保存usb-recovery-sync及logs-committed-reset；随后观察到ADB5038的REC枚举并读取本轮pstore。这次可确认串口重启成功；不能倒推180手动REC是串口结果。panic回调已记录prepared，但181没有触发panic，所以自动panic返回尚未实机确认。
+
+## Metal接入缺项
+
+原生plugin和frontend编译为PONG_GUEST_DARWIN24/PONG_GUEST_22G100，公共PongMetalAbi.h却只对PONG_GUEST_22H374选择600字节，导致本版回落20G81的528字节并拒绝设备。修正共同Darwin24检查，重新编译两处消费者，保留原生PAC Rust边界与实际600字节父类。内核全局sandbox grant同步接受真实CPReady/global与22G100Enabled组合，仍以硬件启动成功为前提。无伪设备或宣称未实现的Metal family。
+
+## 182实际设备结果
+
+实际越过空曲线故障并收到首个显示swap。随后在vc_enable内等待vcputc_lock后解锁时触发真实preemption-disable timeout，186709ticks超过120000ticks。源码地址0xfffffff0074a1870对应首次font-detach锁的unlock返回点；持锁区只交换指针，耗时来自等待正在WC framebuffer滚屏的console writer。不是GPU cache维护路径。panic-only回调保存完整日志及panic-log-complete-recovery-in-5s标记，主机44.72秒实际观察REC并抓到本轮pstore。
+
+还不能以CP/provider发布认定实际Metal渲染完成；在首帧显示交接panic之前，尚无持续GPU帧完成资格。

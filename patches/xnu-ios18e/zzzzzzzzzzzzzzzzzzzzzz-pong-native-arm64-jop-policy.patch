@@ -1,0 +1,46 @@
+--- a/osfmk/arm64/locore.s
++++ b/osfmk/arm64/locore.s
+@@ -723,6 +723,17 @@
+ 
+ .macro EL0_64_VECTOR guest_label
+ 	stp		x0, x1, [sp, #-16]!					// Save x0 and x1 to the exception stack
++#if HAS_NATIVE_PAC
++	/* Plain arm64 tasks use unsigned A-key pointers, as requested by
++	 * IMGPF_NOJOP. Restore the shared kernel's A-key authentication before
++	 * LOAD_USER_PCB authenticates its first kernel data pointer. No user
++	 * register is lost; x0/x1 were saved on the exception stack above. */
++	mrs		x0, SCTLR_EL1
++	orr		x0, x0, #SCTLR_PACIA_ENABLED
++	orr		x0, x0, #SCTLR_PACDA_ENABLED
++	msr		SCTLR_EL1, x0
++	isb
++#endif
+ #if __ARM_KERNEL_PROTECT__
+ 	mov		x18, #0 						// Zero x18 to avoid leaking data to user SS
+ #endif
+@@ -1627,6 +1638,25 @@
+ #endif  /* defined(ERET_IS_NOT_CONTEXT_SYNCHRONIZING) && !__ARM_KERNEL_PROTECT__ */
+ 	strb	wzr, [x1, CPU_SYNC_ON_CSWITCH]
+ 
++#if HAS_NATIVE_PAC
++	/* All saved kernel pointers and the return state have been authed.
++	 * Exceptions are masked, and the remainder only restores raw state.
++	 * Honour this thread's actual exec ABI on EL0 return: arm64e keeps
++	 * A keys enabled; IMGPF_NOJOP arm64 receives unsigned A-key pointers.
++	 * IB/DB remain enabled for the dyld/runtime's ROP authentication. */
++	ldr		w2, [x0, SS64_CPSR]
++	tbnz	w2, PSR64_MODE_EL_SHIFT, Lnative_pac_return_done
++	mrs		x1, TPIDR_EL1
++	ldr		w2, [x1, TH_ARM_MACHINE_FLAGS]
++	tbz		w2, ARM_MACHINE_THREAD_DISABLE_USER_JOP_SHIFT, Lnative_pac_return_done
++	mrs		x1, SCTLR_EL1
++	bic		x1, x1, #SCTLR_PACIA_ENABLED
++	bic		x1, x1, #SCTLR_PACDA_ENABLED
++	msr		SCTLR_EL1, x1
++	isb
++Lnative_pac_return_done:
++#endif
++
+ 	/* Restore arm_saved_state64 */
+ 
+ 	// Skip x0, x1 - we're using them

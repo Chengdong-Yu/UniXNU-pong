@@ -1,0 +1,22 @@
+# Pong macOS kernel. Root windows use the authenticated source storage archive.
+CONFIG_XNU_BUILD_ARCHIVES=y
+CONFIG_XNU_ARM64_16K_PAGES=y
+CONFIG_XNU_NATIVE_CS_HASH_CACHE=n
+CONFIG_XNU_CRYPTO_BOOTSTRAP="source"
+CONFIG_XNU_DT_PANIC_REGION=y
+CONFIG_XNU_ARMVIRT_PLATFORM=n
+CONFIG_XNU_KERNEL_CHAINED_FIXUPS=y
+CONFIG_XNU_NATIVE_RAM_BLOCK=y
+CONFIG_XNU_OWNER_BOOT_MANIFEST=y
+CONFIG_XNU_OWNER_CACHE_MOUNT=y
+CONFIG_XNU_OWNER_CACHE_STARTUP=y
+CONFIG_XNU_OWNER_UNION_SYSTEMOS=y
+CONFIG_XNU_SHENG_PMGR=n
+CONFIG_XNU_OWNER_DATA_MOUNT=y
+CONFIG_XNU_OWNER_DATA_VOLUME_UUID=""
+CONFIG_XNU_SOURCE_STORAGE=y
+CONFIG_XNU_SOURCE_STORAGE_TABLES="userdata"
+CONFIG_XNU_OWNER_ROOT_AUDIT=y
+CONFIG_XNU_OWNER_ROOT_TRUST=y
+CONFIG_XNU_BOOT_PROGRESS=n
+CONFIG_XNU_EXTRA_LD_ARCHIVES="-Wl,-force_load,{tree}/build/pong-source-storage/libPongSourceStorage.a -Wl,-force_load,{tree}/build/pong-software-aes/libPongSoftwareAES.a -Wl,-force_load,{tree}/build/pong-macos-hid/libPongMacHid.a -Wl,-force_load,{tree}/build/native-legacy-display/libPongMacDisplay.a -Wl,-force_load,{tree}/build/pong-macos-a730/libPongMacA730.a -Wl,-force_load,{tree}/build/pong-macos-cdc/libPongMacCdc.a -Wl,-force_load,{tree}/build/pong-macos-usb-host/libPongMacUsbHost.a -Wl,-force_load,{tree}/build/pong-macos-network/libPongMacNetwork.a -Wl,-force_load,{tree}/build/pong-macos-bluetooth/libPongMacBluetooth.a"

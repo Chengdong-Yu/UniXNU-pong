@@ -1,0 +1,175 @@
+diff --git a/NativeAdrenoMetalPlugin.mm b/NativeAdrenoMetalPlugin.mm
+index ee72363..988383e 100644
+--- a/NativeAdrenoMetalPlugin.mm
++++ b/NativeAdrenoMetalPlugin.mm
+@@ -225,7 +225,6 @@ static id clientDevice(unsigned port) {
+         if (auto entryID = (int (*)(unsigned, uint64_t *))dlsym(iokit, "IORegistryEntryGetRegistryEntryID")) entryID(port, &registryID);
+     }
+     // IOSurfaces this GPU reads or writes must be plain rows, as in the render server.
+-    CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
+ #if TARGET_OS_OSX
+     if (geteuid() == 0 && getenv("NATIVE_METAL_PRIMER")) {
+         const std::string root = systemcache::writerDirectory();
+@@ -439,14 +438,10 @@ static id deviceForPort(unsigned port) {
+         }
+ #endif
+ #if TARGET_OS_OSX
+-        // macOS: Turnip opens the accelerator by class (AGXAccelerator here); the display takes plain rows (no Apple framebuffer or IOSurface
+-        // compression). The runtime keeps its default block size: the virtual-machine board shrank it for a 512 MiB GPU pool, which this
+-        // GPU's window does not have. The render server (WindowServer) takes the same path as backboardd on iPadOS below (display hand-off
+-        // client, shader cache directory, pipeline pack, priming), without the iPadOS QuartzCore addresses; every device gets IOGPU's
+-        // answers (IOGPUMetalDeviceShim.h).
+-        setenv("TU_DARWIN_SERVICE", "AGXAccelerator", 1);
+-        setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 1);
+-        CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
++        // Metal discovered the original IOAccelerator family. Turnip opens
++        // Pong's own published transport and uses its fixed ABI 2 selectors.
++        setenv("TU_DARWIN_SERVICE", "NativeAdrenoGpuPublished", 1);
++        setenv("TU_DARWIN_OPEN_TYPE", "0x4147", 1);
+         if (!nativeIsRenderServer()) {
+             // The system shader cache the render server fills (SharedShaderCache.h), read for what this process's own cache lacks.
+             // gpu-prime-system=0: no process reads it and the render server keeps its cache and its priming to itself, as before, for
+@@ -499,7 +494,6 @@ static id deviceForPort(unsigned port) {
+             gpu->mark(0x6A00 | bits);
+         }
+         // The render server compresses its framebuffer (an Apple/AGX layout this GPU does not write) unless told not to; the display driver takes plain rows.
+-        setenv("CA_DISABLE_FRAMEBUFFER_COMPRESSION", "1", 1);
+ #if defined(__arm64e__)
+         // iPadOS 27 picks a 64-bit half-float framebuffer ('RGhA') whenever the display's EDR headroom is above 1 (this panel reports XDR
+         // headroom), which the display path can only show converted, slowly and greyed. As on iPadOS 17, where the render server drew plain
+@@ -514,9 +508,6 @@ static id deviceForPort(unsigned port) {
+         // id02fe1633 read back 0x6E19 in one process: CA_ALLOW_EDR_MIRRORING set and the threshold not raised (a process whose options
+         // were read after the write). The mirroring option is held off the same two ways (bool option 156 at _ca_debug_options
+         // 0x1e702116c + 156; init_debug stores value != 0).
+-        setenv("CA_DISPLAY_EDR_HEADROOM", "1", 1);
+-        setenv("CA_FP16_MIN_HEADROOM", "1e30", 1);
+-        setenv("CA_ALLOW_EDR_MIRRORING", "0", 1);
+ #if !TARGET_OS_OSX
+         // The stored option values and the framebuffer branch are addresses of iPadOS 27's QuartzCore (24A446).
+         if (void *start = dlsym(RTLD_DEFAULT, "CARenderServerStart")) {
+@@ -568,8 +559,6 @@ static id deviceForPort(unsigned port) {
+         // The runtime's creation log reports each VkPipeline making's time to the device's sink, which the telemetry's V row sums
+         // (diag=1).
+         unsetenv("METAL2VULKAN_LOG_PIPELINES");
+-        CFPreferencesSetAppValue(CFSTR("CAEnableFramebufferCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
+-        CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
+         char candidates[7][512] = {};
+         if (!confstr(_CS_DARWIN_USER_CACHE_DIR, candidates[0], sizeof candidates[0] - 16)) candidates[0][0] = 0;
+         if (!confstr(_CS_DARWIN_USER_TEMP_DIR, candidates[1], sizeof candidates[1] - 16)) candidates[1][0] = 0;
+@@ -625,8 +614,6 @@ static id deviceForPort(unsigned port) {
+             return nil;
+         }
+         gpu->mark(0x6802);
+-        // The display hand-off client on its own thread: it only serves, not the discovery.
+-        pthread_t scanout;
+         pthread_attr_t attributes;
+         pthread_attr_init(&attributes);
+         pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+@@ -636,16 +623,7 @@ static id deviceForPort(unsigned port) {
+             pthread_t telemetry;
+             pthread_create(&telemetry, &attributes, streamTelemetry, gpu);
+         }
+-        pthread_create(&scanout, &attributes, [](void *arg) -> void * {
+-            Gpu *g = static_cast<Gpu *>(arg);
+-            sleep(3);
+-            @try {
+-                bridgephase::serveScanout(*g, device);
+-            } @catch (NSException *exception) {
+-                g->mark(0x68f3);
+-            }
+-            return nullptr;
+-        }, gpu);
++        // Pong presents completed IOSurfaces through its GOP copy path.
+         // The cache directory's export to the UFS log only when NativeAdrenoMetal.cacheexport sits beside the bundle: Data persists across
+         // boots now, so the caches no longer need the trip through the host, and once priming has filled the directory, every rescan and
+         // export competed with the render server (int-245: the scanning thread at 45% CPU, the sending one at 48%, frames twice as slow).
+@@ -760,89 +738,3 @@ - (id)initWithAcceleratorPort:(unsigned)port {
+     return nil;
+ }
+ @end
+-
+-#if TARGET_OS_OSX
+-#include <objc/runtime.h>
+-#include <mach/mach_time.h>
+-#include <atomic>
+-// WindowServer's frame pacing, as macOS-DroidVM's plugin (24af265, kc253-kc292), each behind its boot argument.
+-//
+-// ca-triple-buffer=1 sets QuartzCore's debug option CA_FORCE_TRIPLE_BUFFERED_LATENCY (read by IOMFBDisplay::can_update_):
+-// CoreAnimation renders a frame ahead instead of starting each frame only after the last one's buffer came back, which it otherwise
+-// does whenever a frame took longer than a refresh (DroidVM: a heavy window drag from 56-60 to 61-67 frames a second).
+-__attribute__((constructor)) static void tripleBufferFromBootArgs() {
+-    if (strcmp(getprogname(), "WindowServer") || !publish::bootArgSet("ca-triple-buffer=1")) return;
+-    auto setOption = reinterpret_cast<void (*)(unsigned, bool)>(dlsym(RTLD_DEFAULT, "CASetDebugOption"));
+-    auto optionName = reinterpret_cast<const char *(*)(unsigned)>(dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"));
+-    // The option's index differs between QuartzCore builds, so it is found by its name.
+-    unsigned index = ~0u;
+-    for (unsigned i = 0; optionName && i < 1024; ++i) {
+-        const char *name = optionName(i);
+-        if (!name) break;
+-        if (!strcmp(name, "CA_FORCE_TRIPLE_BUFFERED_LATENCY")) { index = i; break; }
+-    }
+-    const bool set = setOption && index != ~0u;
+-    if (set) setOption(index, true);
+-    os_log(OS_LOG_DEFAULT, "NativeAdrenoMetal: CA_FORCE_TRIPLE_BUFFERED_LATENCY %{public}s (option %u)", set ? "set" : "not found", index);
+-}
+-
+-// ca-free-wakeup=1: SkyLight starts each WindowServer update at -[CAWindowServerDisplay nextWakeupTime], which QuartzCore puts on the
+-// refresh grid (the last VBL plus a frame), so an update that took 13 ms is followed by one at 16.7 ms. This answers the earlier of that
+-// and a refresh after the last update's start (-beginExternalUpdate:usingSoftwareRenderer:): the display shows a swap when it comes,
+-// not at a VBL. SkyLight adds its updater delay (0.5 ms) and updates at once only when the last update is more than 1.25 frames before
+-// the answer, so before the due time the answer is the due time less that delay, after it the least time 1.25 frames past the last
+-// start. Without an update in the last second the grid's answer stands. The refresh is vsync='s (120 by default).
+-// DroidVM: a heavy window drag from 60 to 96 frames a second.
+-static std::atomic<uint64_t> gUpdateBegan{0}, gLastAsk{0};
+-static double hostSeconds(uint64_t t) {
+-    static mach_timebase_info_data_t base;
+-    if (!base.denom) mach_timebase_info(&base);
+-    return (double)t * base.numer / base.denom / 1e9;
+-}
+-static uint64_t hostTicks(double seconds) {
+-    static mach_timebase_info_data_t base;
+-    if (!base.denom) mach_timebase_info(&base);
+-    return (uint64_t)(seconds * 1e9 * base.denom / base.numer);
+-}
+-__attribute__((constructor)) static void freeWakeupFromBootArgs() {
+-    if (strcmp(getprogname(), "WindowServer") || !publish::bootArgSet("ca-free-wakeup=1")) return;
+-    char args[1100] = {};
+-    size_t size = sizeof args - 1;
+-    unsigned hz = 120;
+-    if (sysctlbyname("kern.bootargs", args, &size, nullptr, 0) == 0)
+-        if (const char *at = publish::bootArgToken(args, "vsync=")) {
+-            const int value = atoi(at + 6);
+-            if (value >= 30 && value <= 240) hz = (unsigned)value;
+-        }
+-    const double refresh = 1.0 / hz;
+-    Class display = objc_getClass("CAWindowServerDisplay");
+-    static SEL wakeSel = sel_registerName("nextWakeupTime"), beginSel = sel_registerName("beginExternalUpdate:usingSoftwareRenderer:");
+-    Method wake = display ? class_getInstanceMethod(display, wakeSel) : nullptr;
+-    Method begin = display ? class_getInstanceMethod(display, beginSel) : nullptr;
+-    if (!wake || !begin || method_getTypeEncoding(wake)[0] != 'd' || method_getNumberOfArguments(begin) != 4) {
+-        os_log(OS_LOG_DEFAULT, "NativeAdrenoMetal: free wakeup: CAWindowServerDisplay lacks %{public}s",
+-               !wake ? "nextWakeupTime" : "beginExternalUpdate:usingSoftwareRenderer:");
+-        return;
+-    }
+-    static auto wakeGrid = reinterpret_cast<double (*)(id, SEL)>(method_getImplementation(wake));
+-    static auto beginOriginal = reinterpret_cast<uint64_t (*)(id, SEL, void *, uint64_t)>(method_getImplementation(begin));
+-    method_setImplementation(begin, imp_implementationWithBlock(^uint64_t(id self, void *update, uint64_t software) {
+-        // The update's start is SkyLight's last ask before it, where its update callback began.
+-        const uint64_t now = mach_absolute_time(), asked = gLastAsk.load(std::memory_order_relaxed);
+-        gUpdateBegan.store(asked && now - asked < hostTicks(0.003) ? asked : now, std::memory_order_relaxed);
+-        return beginOriginal(self, beginSel, update, software);
+-    }));
+-    method_setImplementation(wake, imp_implementationWithBlock(^double(id self) {
+-        const double grid = wakeGrid(self, wakeSel);
+-        gLastAsk.store(mach_absolute_time(), std::memory_order_relaxed);
+-        const uint64_t began = gUpdateBegan.load(std::memory_order_relaxed);
+-        if (grid <= 0 || !began) return grid;
+-        const double now = hostSeconds(mach_absolute_time()), start = hostSeconds(began);
+-        if (now - start > 1.0) return grid;
+-        const double due = start + refresh - 0.0005, ahead = start + 1.25 * refresh + 0.001;
+-        if (now < due) return due < grid ? due : grid;
+-        return now > ahead ? now : ahead;
+-    }));
+-    os_log(OS_LOG_DEFAULT, "NativeAdrenoMetal: free wakeup on (%.2f ms)", refresh * 1e3);
+-}
+-#endif

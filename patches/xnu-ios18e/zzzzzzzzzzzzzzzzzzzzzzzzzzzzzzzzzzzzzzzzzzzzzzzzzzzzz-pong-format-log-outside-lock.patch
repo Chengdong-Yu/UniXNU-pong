@@ -1,0 +1,87 @@
+--- a/bsd/kern/subr_prf.c
++++ b/bsd/kern/subr_prf.c
+@@ -408,6 +408,29 @@
+ 	}
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_PONG)
++/* Format the optional os_log mirror before taking the shared message-buffer
++ * ticket lock. Preserve __doprnt's kernel-log pointer/privacy handling. */
++struct pong_log_buffer { char *data; size_t size, used; };
++static void
++pong_log_character(int c, void *context)
++{
++    struct pong_log_buffer *buffer = context;
++    if (c && c != '\r' && c != 0177 && buffer->used < buffer->size) {
++        buffer->data[buffer->used++] = (char)c;
++    }
++}
++size_t pong_log_format(char *, size_t, const char *, va_list, bool);
++size_t
++pong_log_format(char *data, size_t capacity, const char *format, va_list args, bool addcr)
++{
++    struct pong_log_buffer buffer = { data, capacity, 0 };
++    __doprnt(format, args, pong_log_character, &buffer, 10, TRUE);
++    if (addcr) pong_log_character('\n', &buffer);
++    return buffer.used;
++}
++#endif
++
+ bool
+ printf_log_locked(bool addcr, const char *fmt, ...)
+ {
+--- a/libkern/os/log.c
++++ b/libkern/os/log.c
+@@ -130,6 +130,7 @@
+ extern bool bsd_log_lock(bool);
+ #if defined(ARM64_BOARD_CONFIG_PONG)
+ extern bool pong_bsd_log_try(void);
++extern size_t pong_log_format(char *, size_t, const char *, va_list, bool);
+ #endif
+ extern void bsd_log_unlock(void);
+ extern void logwakeup(void);
+@@ -621,6 +622,36 @@
+ _os_log_to_msgbuf_internal(const char *format, va_list args, uint64_t timestamp,
+     bool safe, bool logging, bool addcr)
+ {
++#if defined(ARM64_BOARD_CONFIG_PONG)
++    /* Native387 held log_lock throughout __doprnt while a network log's
++     * oslogwakeup spun on it. Only this optional text mirror changes: no
++     * formatting, allocation, replay or console IO under the ticket lock.
++     * The original structured unified-log path and fatal handling remain. */
++    char buffer[768];
++    va_list copy;
++    va_copy(copy, args);
++    size_t length = pong_log_format(buffer, sizeof(buffer), format, copy, addcr);
++    va_end(copy);
++    (void)timestamp; (void)safe; (void)logging;
++    if (!pong_bsd_log_try()) {
++        counter_inc(&oslog_msgbuf_dropped_msgcount);
++        return;
++    }
++    if (msgbufp->msg_size <= 0 || msgbufp->msg_bufx < 0 ||
++        msgbufp->msg_bufx >= msgbufp->msg_size) {
++        bsd_log_unlock();
++        counter_inc(&oslog_msgbuf_dropped_msgcount);
++        return;
++    }
++    if (length > (size_t)msgbufp->msg_size) length = (size_t)msgbufp->msg_size;
++    const size_t first = MIN(length, (size_t)(msgbufp->msg_size - msgbufp->msg_bufx));
++    memcpy(msgbufp->msg_bufc + msgbufp->msg_bufx, buffer, first);
++    if (length > first) memcpy(msgbufp->msg_bufc, buffer + first, length - first);
++    msgbufp->msg_bufx = (int)(((size_t)msgbufp->msg_bufx + length) % (size_t)msgbufp->msg_size);
++    bsd_log_unlock();
++    logwakeup();
++    counter_inc(&oslog_msgbuf_msgcount);
++#else
+ 	/*
+ 	 * The following threshold was determined empirically as the point where
+ 	 * it would be more advantageous to be able to fit in more log lines than
+@@ -725,6 +756,7 @@
+ 	bsd_log_unlock();
+ 	logwakeup();
+ 	counter_inc(&oslog_msgbuf_msgcount);
++#endif
+ }
+ 
+ static void

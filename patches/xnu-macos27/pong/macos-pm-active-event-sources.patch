@@ -1,0 +1,38 @@
+diff --git a/iokit/Kernel/IOServicePM.cpp b/iokit/Kernel/IOServicePM.cpp
+--- a/iokit/Kernel/IOServicePM.cpp
++++ b/iokit/Kernel/IOServicePM.cpp
+@@ -9040,6 +9040,7 @@ IOPMRequestQueue::init( IOService * inOwner, Action inAction )
+ 		return false;
+ 	}
+ 
++	flags |= kActive;
+ 	queue_init(&fQueue);
+ 	fLock = IOLockAlloc();
+ 	return fLock != NULL;
+@@ -9148,6 +9149,7 @@ IOPMWorkQueue::init( IOService * inOwner, Action invoke, Action retire )
+ 		return false;
+ 	}
+ 
++	flags |= kActive;
+ 	queue_init(&fWorkQueue);
+ 
+ 	fInvokeAction  = invoke;
+@@ -9397,6 +9399,7 @@ IOPMCompletionQueue::init( IOService * inOwner, Action inAction )
+ 		return false;
+ 	}
+ 
++	flags |= kActive;
+ 	queue_init(&fQueue);
+ 	return true;
+ }
+diff --git a/iokit/Kernel/IOPMPowerStateQueue.cpp b/iokit/Kernel/IOPMPowerStateQueue.cpp
+--- a/iokit/Kernel/IOPMPowerStateQueue.cpp
++++ b/iokit/Kernel/IOPMPowerStateQueue.cpp
+@@ -51,6 +51,7 @@ IOPMPowerStateQueue::init( OSObject * inOwner, Action inAction )
+ 		return false;
+ 	}
+ 
++	flags |= kActive;
+ 	queue_init( &queueHead );
+ 
+ 	queueLock = IOLockAlloc();

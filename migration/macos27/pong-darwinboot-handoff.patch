@@ -1,0 +1,328 @@
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
+index f0f7650..a59bb13 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.c
++++ b/DarwinBootPkg/Driver/DarwinBoot.c
+@@ -52,12 +52,15 @@ typedef struct {
+   UINT64  TrustCache;
+   UINT64  Addon;
+   UINT64  Policy;
++  UINT64  Trampoline;
+   UINT64  Used;
+ } LAYOUT;
+ 
+ STATIC EFI_HANDLE  mImage;
+ UINT64 EFIAPI DarwinCurrentEl (VOID);
+ VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes);
++VOID EFIAPI DarwinEnterEnd (VOID);
++typedef VOID (EFIAPI *DARWIN_TRANSITION)(UINT64, UINT64, UINT64, UINT64, UINT64, UINT64);
+ VOID EFIAPI DarwinFlush (UINT64 Memory, UINT64 Size);
+ 
+ #define READ_SYSREG(Name)  ({ UINT64 Value_; __asm__ volatile ("mrs %0, " #Name : "=r" (Value_)); Value_; })
+@@ -636,6 +639,29 @@ AllocateSpan (KERNEL *Kernel, UINT64 WindowSize, UINT64 HeadSize, EFI_PHYSICAL_A
+   return Status;
+ }
+ 
++#include "PongUsbOwnership.h"
++
++// Pong DT reserves this persistent_ram pmsg zone separately from the console.
++#define PONG_BOOT_PMSG 0x85400000ULL
++#define PONG_BOOT_RECORD_BYTES 52
++STATIC UINT64
++PongStartBootRecord (VOID)
++{
++  CONST CHAR8 Name[12] = "PONGMACBOOT";
++  UINT8 *Record = (UINT8 *)(UINTN)PONG_BOOT_PMSG;
++  // persistent_ram header {signature, start, size}; its payload begins at +12.
++  WriteUnaligned32((UINT32 *)Record, 0);
++  ZeroMem(Record + 12, PONG_BOOT_RECORD_BYTES);
++  CopyMem(Record + 12, Name, sizeof(Name));
++  WriteUnaligned64((UINT64 *)(Record + 24), 1);
++  WriteUnaligned32((UINT32 *)(Record + 4), PONG_BOOT_RECORD_BYTES);
++  WriteUnaligned32((UINT32 *)(Record + 8), PONG_BOOT_RECORD_BYTES);
++  WriteUnaligned32((UINT32 *)Record, 0x43474244);
++  DarwinFlush(PONG_BOOT_PMSG, 12 + PONG_BOOT_RECORD_BYTES);
++  return PONG_BOOT_PMSG + 24;
++}
++
++
+ // The image behind the kernel: boot arguments, device tree, RAM disk, trust caches, GPU addon, root policies.
+ // Every boundary is aligned to at most 16 KiB, so the bytes used are the same at every address that has the
+ // kernel's offset inside a 2 MiB block.
+@@ -658,7 +684,8 @@ PlaceImage (
+   Layout->TrustCache = Layout->Ramdisk + RamdiskBytes;
+   Layout->Addon = ALIGN_VALUE (Layout->TrustCache + TrustCacheSize, SIZE_16KB);
+   Layout->Policy = ALIGN_VALUE (Layout->Addon + AddonSize, SIZE_16KB);
+-  Layout->Used = ALIGN_VALUE (Layout->Policy + PolicySize, SIZE_16KB) - Address;
++  Layout->Trampoline = ALIGN_VALUE (Layout->Policy + PolicySize, SIZE_16KB);
++  Layout->Used = Layout->Trampoline + EFI_PAGE_SIZE - Address;
+ }
+ 
+ // The table for free memory outside the window (MemoryWindow.h DarwinOutsideRanges): the property
+@@ -813,13 +840,15 @@ Boot (
+   CHAR8                           CommandLine[1024];
+   UINT64                          Video[6];
+   LAYOUT                          Layout;
++  EFI_PHYSICAL_ADDRESS            UsbAddress = 0;
++  UINTN                           TransitionBytes;
++  DARWIN_TRANSITION               Enter;
+   UINTN                           ExcludedOffset;
+   UINTN                           ExcludedCapacity;
+   UINTN                           ExcludedCount;
+   UINT8                           *Excluded;
+   UINT64                          HeadSize;
+   UINT64                          Allocated;
+-  UINT64                          Cursor;
+   UINTN                           InputsOffset;
+   UINTN                           OutsideOffset;
+   UINTN                           OutsideCapacity;
+@@ -891,6 +920,7 @@ Boot (
+   InputsOffset = MAX_UINTN;
+   OutsideOffset = MAX_UINTN;
+   OutsideCapacity = 0;
++  if (UsbRequested(CommandLine)) AddUsbSlots(&Tree, &TreeSize);
+   if (!FindOutsideTable (Tree, TreeSize, &OutsideOffset, &OutsideCapacity)) { OutsideOffset = MAX_UINTN; }
+   if (!AdtNode (Tree, TreeSize, &Offset, 0, 3, &RamdiskOffset, &TrustCacheOffset, &AddonOffset, &PolicyOffset, &WindowSize, &KeepPacked, &ExcludedOffset, &ExcludedCapacity, &InputsOffset) || (Offset != TreeSize)) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+   if (KeepPacked && (!RamdiskPacked || (RamdiskOffset == MAX_UINTN))) { Status = EFI_COMPROMISED_DATA; goto Fail; }
+@@ -957,6 +987,12 @@ Boot (
+   Status = ReadBootVideo (Video);
+   if (EFI_ERROR (Status)) { goto Fail; }
+   RamdiskBytes = ALIGN_VALUE (KeepPacked ? Request->RamdiskSize : RamdiskExpandedSize, EFI_PAGE_SIZE);
++  TransitionBytes = (UINTN)DarwinEnterEnd - (UINTN)DarwinEnter;
++  if (!TransitionBytes || TransitionBytes > EFI_PAGE_SIZE) { Status = EFI_LOAD_ERROR; goto Fail; }
++  if (mUsbDmaOffset != MAX_UINTN) {
++    UsbAddress = 0xffffffffULL;
++    if (EFI_ERROR(gBS->AllocatePages(AllocateMaxAddress, EfiReservedMemoryType, 8, &UsbAddress))) UsbAddress = 0;
++  }
+   if (ExcludedOffset == MAX_UINTN) {
+     Status = AllocateWindow (&Kernel, WindowSize, &Address);
+     Allocated = WindowSize;
+@@ -981,6 +1017,11 @@ Boot (
+     goto Fail;
+   }
+   ZeroMem ((VOID *)(UINTN)Address, (UINTN)Used);
++  // Continue execution in owned identity-mapped RAM when SCTLR.M is cleared.
++  CopyMem((VOID *)(UINTN)Layout.Trampoline, (CONST VOID *)(UINTN)DarwinEnter, TransitionBytes);
++  DarwinFlush(Layout.Trampoline, TransitionBytes);
++  __asm__ volatile ("ic iallu\n\tdsb sy\n\tisb" ::: "memory");
++  Enter = (DARWIN_TRANSITION)(UINTN)Layout.Trampoline;
+   for (Index = 0; Index < Kernel.Count; Index++) {
+     CopyMem ((VOID *)(UINTN)(Address + Kernel.Segments[Index].Address - Kernel.Base),
+              (UINT8 *)Image + Kernel.Segments[Index].FileOffset, (UINTN)Kernel.Segments[Index].FileSize);
+@@ -998,6 +1039,11 @@ Boot (
+   Args->DeviceTreeLength = (UINT32)TreeSize;
+   CopyMem (Args->CommandLine, CommandLine, sizeof (CommandLine));
+   CopyMem ((VOID *)(UINTN)TreeAddress, Tree, TreeSize);
++  if (UsbAddress && mUsbDmaOffset != MAX_UINTN) {
++    WriteUnaligned64((UINT64 *)(UINTN)(TreeAddress + mUsbDmaOffset), UsbAddress);
++    WriteUnaligned64((UINT64 *)(UINTN)(TreeAddress + mUsbDmaOffset + 8), SIZE_32KB);
++    QuiesceUsb(TreeAddress, UsbAddress);
++  }
+   if (Request->Ramdisk != NULL) {
+     if (KeepPacked) { CopyMem ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize); }
+     else { CopyRamdisk ((VOID *)(UINTN)RamdiskAddress, Request->Ramdisk, Request->RamdiskSize, RamdiskPacked); }
+@@ -1101,7 +1147,8 @@ Boot (
+   DEBUG ((DEBUG_ERROR, "ID_AA64MMFR0_EL1 0x%lx  (PARange %lu, 4 KiB granule %a)\n", READ_SYSREG (id_aa64mmfr0_el1),
+           READ_SYSREG (id_aa64mmfr0_el1) & 0xF, (((READ_SYSREG (id_aa64mmfr0_el1) >> 28) & 0xF) == 0xF) ? "NOT supported" : "supported"));
+   DEBUG ((DEBUG_ERROR, "ID_AA64PFR0_EL1  0x%lx\n", READ_SYSREG (id_aa64pfr0_el1)));
+-  DEBUG ((DEBUG_ERROR, "\nExiting boot services. A green bar across the top\nmarks the loader handoff before the kernel branch.\n"));
++  DEBUG ((DEBUG_ERROR, "owned transition pa 0x%lx; exiting boot services\n", Layout.Trampoline));
++  UINT64 BootRecord = PongStartBootRecord();
+   for (Attempt = 0; Attempt < 3; Attempt++) {
+     MapSize = Capacity;
+     Status = gBS->GetMemoryMap (&MapSize, Map, &Key, &Stride, &Version);
+@@ -1126,19 +1173,8 @@ Boot (
+     }
+     Status = gBS->ExitBootServices (mImage, Key);
+     if (!EFI_ERROR (Status)) {
+-      if (Excluded == NULL) {
+-        DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, WindowSize, Video[0], Video[2] * Video[4]);
+-        CpuDeadLoop ();
+-      }
+-      // The usable memory behind the head leaves the data cache as the head does in DarwinEnter. An excluded
+-      // range is not touched: the firmware may not even map it.
+-      Cursor = Address + HeadSize;
+-      for (Index = 0; Index < ExcludedCount; Index++) {
+-        if (DarwinRangeBase (Excluded, Index) > Cursor) { DarwinFlush (Cursor, DarwinRangeBase (Excluded, Index) - Cursor); }
+-        Cursor = DarwinRangeBase (Excluded, Index) + DarwinRangeSize (Excluded, Index);
+-      }
+-      if (Address + WindowSize > Cursor) { DarwinFlush (Cursor, Address + WindowSize - Cursor); }
+-      DarwinEnter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, HeadSize, Video[0], Video[2] * Video[4]);
++      // Untouched pages do not need to be cache-cleaned by the loader.
++      Enter (ArgsAddress, Address + Kernel.Entry - Kernel.Base, Address, Used, BootRecord, 0);
+       CpuDeadLoop ();
+     }
+     if (Status != EFI_INVALID_PARAMETER) { CpuDeadLoop (); }
+@@ -1146,6 +1182,10 @@ Boot (
+   CpuDeadLoop ();
+   return EFI_ABORTED;
+ Fail:
++  if (mUsbStopped && mUsbFunction != NULL && mUsbFunction->StartController != NULL) {
++    (VOID)mUsbFunction->StartController(mUsbFunction);
++  }
++  if (UsbAddress != 0) gBS->FreePages(UsbAddress, 8);
+   if (Root != NULL) { Root->Close (Root); }
+   if (Image != NULL) { FreePool (Image); }
+   if (Tree != NULL) { FreePool (Tree); }
+diff --git a/DarwinBootPkg/Driver/DarwinBoot.inf b/DarwinBootPkg/Driver/DarwinBoot.inf
+index 3a199d4..6be8f47 100644
+--- a/DarwinBootPkg/Driver/DarwinBoot.inf
++++ b/DarwinBootPkg/Driver/DarwinBoot.inf
+@@ -10,6 +10,7 @@
+ [Sources]
+   DarwinBoot.c
+   PackedRamdisk.h
++  PongUsbOwnership.h
+   MemoryWindow.h
+   LoaderInputs.h
+   BootArgs.h
+@@ -37,6 +38,7 @@
+   gEfiLoadedImageProtocolGuid ## CONSUMES
+   gEfiGraphicsOutputProtocolGuid ## CONSUMES
+   gEfiBlockIoProtocolGuid ## SOMETIMES_CONSUMES
++  gEfiUsbFunctionIoProtocolGuid ## SOMETIMES_CONSUMES
+ 
+ [Guids]
+   gEfiFileInfoGuid
+diff --git a/DarwinBootPkg/Driver/Entry.S b/DarwinBootPkg/Driver/Entry.S
+index 2d34e4a..e012dc8 100644
+--- a/DarwinBootPkg/Driver/Entry.S
++++ b/DarwinBootPkg/Driver/Entry.S
+@@ -24,24 +24,17 @@ ASM_FUNC(DarwinFlush)
+ 2:
+   ret
+ 
+-// x0=boot_args PA, x1=entry PA, x2=owned PA, x3=owned size, x4=frame buffer
+-// PA (0 for none), x5=its size in bytes. EL1 only.
++// x0=boot args PA, x1=entry PA, x2=owned PA, x3=populated size,
++// x4=reserved Pong boot record PA. EL1 only.
+ ASM_FUNC(DarwinEnter)
+   msr daifset, #15
+-  // Paint the top 1/16 of the framebuffer green (BGRA 0xFF00FF00)
+-  // before cache maintenance, MMU shutdown and the branch to the kernel.
+-  cbz x4, 2f
+-  lsr x9, x5, #4
+-  bic x9, x9, #7
+-  mov w10, #0xFF00
+-  movk w10, #0xFF00, lsl #16
+-  mov x11, x4
+-3:
+-  stp w10, w10, [x11], #8
+-  subs x9, x9, #8
+-  b.hi 3b
++  mov x12, x4
++  cbz x12, 5f
++  mov x9, #2
++  str x9, [x12]
++  dc cvac, x12
+   dsb sy
+-2:
++5:
+   add x5, x2, x3
+   mrs x6, ctr_el0
+   ubfx x6, x6, #16, #4
+@@ -68,4 +61,11 @@ ASM_FUNC(DarwinEnter)
+   tlbi vmalle1
+   dsb sy
+   isb
++  cbz x12, 6f
++  mov x9, #3
++  str x9, [x12]
++  dsb sy
++6:
+   br x1
++
++ASM_FUNC(DarwinEnterEnd)
+diff --git a/DarwinBootPkg/Driver/PongUsbOwnership.h b/DarwinBootPkg/Driver/PongUsbOwnership.h
+new file mode 100644
+index 0000000..0ed5675
+--- /dev/null
++++ b/DarwinBootPkg/Driver/PongUsbOwnership.h
+@@ -0,0 +1,88 @@
++// SPDX-License-Identifier: BSD-2-Clause-Patent
++// Optional Pong USB ownership, independent of the existing audio carveout.
++// Never certify PHY/repeater retention from a clock bit or StopController.
++#include <Protocol/UsbFunctionIo.h>
++STATIC UINTN mUsbDmaOffset=MAX_UINTN,mUsbHandoffOffset=MAX_UINTN,mUsbStatusOffset=MAX_UINTN;
++STATIC EFI_USBFN_IO_PROTOCOL *mUsbFunction;
++STATIC BOOLEAN mUsbStopped;
++STATIC BOOLEAN UsbRequested (CONST CHAR8 *Args)
++{
++  CONST CHAR8 *At=Args;
++  while((At=AsciiStrStr(At,"pong_usb=1"))!=NULL) {
++    if((At==Args || At[-1]==' ' || At[-1]=='\t') &&
++       (At[10]==0 || At[10]==' ' || At[10]=='\t'))return TRUE;
++    At+=10;
++  }
++  return FALSE;
++}
++
++STATIC BOOLEAN
++FindUsbChosen (CONST UINT8 *Data, UINTN Size, UINTN *At, UINTN Depth, UINTN *Chosen)
++{
++  UINTN Start=*At, I; UINT32 Props, Children, Length; BOOLEAN IsChosen=FALSE;
++  if (Depth>64 || *At>Size || Size-*At<8) return FALSE;
++  Props=U32(Data+*At); Children=U32(Data+*At+4); *At+=8;
++  if (Props>(Size-*At)/36) return FALSE;
++  for(I=0;I<Props;I++) {
++    CONST CHAR8 *Key;
++    if (*At>Size || Size-*At<36 || ScanMem8(Data+*At,32,0)==NULL) return FALSE;
++    Key=(CONST CHAR8 *)(Data+*At); Length=U32(Data+*At+32); *At+=36;
++    if(Length>Size-*At) return FALSE;
++    if(Depth==1 && AsciiStrCmp(Key,"name")==0 && Length==7 && CompareMem(Data+*At,"chosen",7)==0)IsChosen=TRUE;
++    if(AsciiStrCmp(Key,"pong-usb-dma")==0 || AsciiStrCmp(Key,"pong-usb-handoff")==0 || AsciiStrCmp(Key,"pong-usb-status")==0)return FALSE;
++    *At=ALIGN_VALUE(*At+Length,4);if(*At>Size)return FALSE;
++  }
++  if(IsChosen){if(*Chosen!=MAX_UINTN)return FALSE;*Chosen=Start;}
++  for(I=0;I<Children;I++)if(!FindUsbChosen(Data,Size,At,Depth+1,Chosen))return FALSE;
++  return TRUE;
++}
++STATIC VOID UsbSlot (UINT8 *Data, UINTN *At, CONST CHAR8 *Name, UINT32 Bytes, UINTN *Slot)
++{
++  AsciiStrCpyS((CHAR8 *)(Data+*At),32,Name);
++  WriteUnaligned32((UINT32 *)(Data+*At+32),Bytes);*At+=36;
++  *Slot=*At;*At+=Bytes;
++}
++STATIC VOID AddUsbSlots (VOID **Tree, UINTN *Size)
++{
++  UINTN At=0,Chosen=MAX_UINTN,Insert; UINT8 *Next;
++  mUsbDmaOffset=mUsbHandoffOffset=mUsbStatusOffset=MAX_UINTN;
++  if(!FindUsbChosen(*Tree,*Size,&At,0,&Chosen) || At!=*Size || Chosen==MAX_UINTN || *Size>SIZE_16MB-172)return;
++  Next=AllocateZeroPool(*Size+172);if(Next==NULL)return;
++  Insert=Chosen+8;CopyMem(Next,*Tree,Insert);At=Insert;
++  UsbSlot(Next,&At,"pong-usb-dma",16,&mUsbDmaOffset);
++  UsbSlot(Next,&At,"pong-usb-handoff",32,&mUsbHandoffOffset);
++  UsbSlot(Next,&At,"pong-usb-status",16,&mUsbStatusOffset);
++  CopyMem(Next+At,(UINT8 *)*Tree+Insert,*Size-Insert);
++  WriteUnaligned32((UINT32 *)(Next+Chosen),U32(Next+Chosen)+3);
++  FreePool(*Tree);*Tree=Next;*Size+=172;
++}
++STATIC VOID QuiesceUsb (UINT64 Tree, EFI_PHYSICAL_ADDRESS Dma)
++{
++  EFI_STATUS Result; UINT64 *Record;
++  mUsbFunction=NULL;mUsbStopped=FALSE;
++  if(!Dma || mUsbHandoffOffset==MAX_UINTN || mUsbStatusOffset==MAX_UINTN)return;
++  Result=gBS->LocateProtocol(&gEfiUsbFunctionIoProtocolGuid,NULL,(VOID **)&mUsbFunction);
++  Record=(UINT64 *)(UINTN)(Tree+mUsbStatusOffset);
++  WriteUnaligned64(Record,1);WriteUnaligned64(Record+1,Result);
++  if(EFI_ERROR(Result) || mUsbFunction==NULL)return;
++  if(mUsbFunction->Revision<EFI_USBFN_IO_PROTOCOL_REVISION) {
++    WriteUnaligned64(Record+1,EFI_UNSUPPORTED);return;
++  }
++  if(mUsbFunction->StopController==NULL)return;
++  EFI_USBFN_PORT_TYPE Port = EfiUsbUnknownPort;
++  BOOLEAN DataPort = FALSE;
++  if (mUsbFunction->DetectPort != NULL && !EFI_ERROR(mUsbFunction->DetectPort(mUsbFunction,&Port))) {
++    DataPort = (Port == EfiUsbStandardDownstreamPort || Port == EfiUsbChargingDownstreamPort);
++  }
++  Result=mUsbFunction->StopController(mUsbFunction);
++  WriteUnaligned64(Record,2);WriteUnaligned64(Record+1,Result);
++  if(EFI_ERROR(Result))return;
++  mUsbStopped=TRUE;
++  if (DataPort) WriteUnaligned64(Record,3);
++  Record=(UINT64 *)(UINTN)(Tree+mUsbHandoffOffset);
++  WriteUnaligned64(Record,1);WriteUnaligned64(Record+1,0xa600000);
++  WriteUnaligned64(Record+2,0);WriteUnaligned64(Record+3,2);
++  // Bit 1 proves old firmware ownership ended. Bit 0 stays CLEAR: a
++  // successful stop does not prove Pong's eUSB2 PHY/repeater remains powered.
++  // XNU must not enter MMIO until its board layer can establish that fact.
++}

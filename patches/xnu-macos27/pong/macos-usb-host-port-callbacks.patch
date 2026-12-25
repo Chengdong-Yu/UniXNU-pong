@@ -1,0 +1,32 @@
+diff --git a/iokit/Kernel/IOServicePM.cpp b/iokit/Kernel/IOServicePM.cpp
+--- a/iokit/Kernel/IOServicePM.cpp
++++ b/iokit/Kernel/IOServicePM.cpp
+@@ -1334,9 +1334,13 @@
+ 		// it does nothing. One ramification of not always registering
+ 		// is the one fewer retain count held.
+ 
++		bool nativeUSBPowerCallbacks = false;
++#if !__has_builtin(__builtin_load_member_function_pointer)
++		nativeUSBPowerCallbacks = (powerDriver == this);
++#endif
+ 		root = getPlatform()->getProvider();
+ 		assert(root);
+-		if (!root ||
++		if (nativeUSBPowerCallbacks || !root ||
+ 		    ((OSMemberFunctionCast(void (*)(void),
+ 		    root, &IOService::powerStateDidChangeTo)) !=
+ 		    ((OSMemberFunctionCast(void (*)(void),
+diff --git a/iokit/Kernel/IOWorkLoop.cpp b/iokit/Kernel/IOWorkLoop.cpp
+--- a/iokit/Kernel/IOWorkLoop.cpp
++++ b/iokit/Kernel/IOWorkLoop.cpp
+@@ -715,6 +715,10 @@ IOWorkLoop::eventSourcePerformsWork(IOEventSource *inEventSource)
+ 
+ 		if (ptr1 == ptr2) {
+ 			result = false;
++#if !__has_builtin(__builtin_load_member_function_pointer)
++			result = !inEventSource->metaCast("IOCommandGate") &&
++			    inEventSource->getMetaClass() != IOEventSource::metaClass;
++#endif
+ 		}
+ 	}
+ 

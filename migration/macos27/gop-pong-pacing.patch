@@ -1,0 +1,30 @@
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -355,7 +355,7 @@
+     }
+     void beginDpuLatch(const OriginalLegacySwapRequest *request,uint64_t bytes) {
+         latchRequest=request;latchBytes=bytes;transferred=true;
+-        latchStart=mach_absolute_time();latchTimer->setTimeoutUS(500);
++        latchStart=mach_absolute_time();latchTimer->setTimeoutUS(200);
+     }
+     bool presentPanel(const OriginalLegacySwapRequest *request,const void *source,uint64_t sourceLength,
+                       uint64_t sourceStride,bool half,bool xr10=false) {
+@@ -432,7 +432,7 @@
+             fenceSlow=true;
+         }
+         gpuTraceEvent(GpuTraceDisplayFence,0,traceId(request),known?3:4,fenceTarget,submitted,retired,ns,detail[0],detail[1],detail[2]);
+-        fenceTimer->setTimeoutUS(200);
++        fenceTimer->setTimeoutUS(100);
+         return false;
+     }
+     static void fenceFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->fenceTick();}
+@@ -442,7 +442,7 @@
+     static void latchFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->latchTick();}
+     void latchTick() {
+         if(!latchRequest)return;
+         const int result=pong_macos_dpu_complete();
+-        if(!result){latchTimer->setTimeoutUS(500);return;}
++        if(!result){latchTimer->setTimeoutUS(200);return;}
+         if(result<0){directFailed=true;latchRequest=nullptr;stat(12);return;}
+         uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-latchStart,&ns);

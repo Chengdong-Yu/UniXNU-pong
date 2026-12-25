@@ -1,0 +1,45 @@
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -1111,7 +1111,7 @@
+             ident(color,kDisplayColorID);ident(timing,kDisplayTimingID);
+             if(!colors->setObject(color) || !timingColors->setObject(color) || !timings->setObject(timing))break;
+             native_legacy_ioav_timing_colors(timing,timingColors);
+-            if(!putString(product,"ManufacturerID","UNX") || !putNumber(product,"ProductID",0) || !putNumber(product,"SerialNumber",0) ||
++            if(!putString(product,"ManufacturerID","UNX") || !putNumber(product,"ProductID",PongMacDisplayMode::ProductId) || !putNumber(product,"SerialNumber",0) ||
+                !putString(product,"ProductName","UniXNU Display"))break;
+             if(!putPoint(chromaticity,"Red",41943,21627) || !putPoint(chromaticity,"Green",19661,39322) ||
+                !putPoint(chromaticity,"Blue",9830,3932) || !putNumber(white,"Gamma",144179))break;
+@@ -1121,12 +1121,9 @@
+                !putNumber(attributes,"ContinuousFrequencySupport",3) ||
+                !putNumber(attributes,"NativeFormatHorizontalPixels",width) || !putNumber(attributes,"NativeFormatVerticalPixels",height) ||
+                !putNumber(attributes,"PreciseAspectRatio",((uint64_t)width<<16)/height))break;
+-            uint32_t pitch=0;
+-            if(getDotPitch(&pitch)==kIOReturnSuccess && pitch) {
+-                // Dot pitch in dots per inch; image size in centimetres.
+-                if(!putNumber(attributes,"MaxHorizontalImageSize",(width*254ULL/pitch+50)/100) ||
+-                   !putNumber(attributes,"MaxVerticalImageSize",(height*254ULL/pitch+50)/100))break;
+-            }
++            const auto size=PongMacDisplayMode::physicalSize(pong_macos_display_landscape());
++            if(!putNumber(attributes,"MaxHorizontalImageSize",(size.width+5)/10) ||
++               !putNumber(attributes,"MaxVerticalImageSize",(size.height+5)/10))break;
+             if(!putString(transport,"Upstream","Other") ||
+                !putString(transport,"Downstream",primary?"MIPI":"Other") ||
+                (primary && (!setProperty("Location","Embedded") || !setProperty("built-in",true))))break;
+@@ -1171,12 +1168,12 @@
+         static const uint8_t header[8]={0x00,0xff,0xff,0xff,0xff,0xff,0xff,0x00};
+         memcpy(edid,header,8);
+         edid[8]=0x55;edid[9]=0xd8;            // manufacturer "UNX", as the display attributes' ManufacturerID
+-        edid[10]=0x01;                         // product 1
++        edid[10]=uint8_t(PongMacDisplayMode::ProductId);
++        edid[11]=uint8_t(PongMacDisplayMode::ProductId>>8);
+         edid[17]=2026-1990;edid[18]=1;edid[19]=4;   // EDID 1.4
+         edid[20]=0xa0;                         // digital, 8 bits per color
+-        uint32_t pitch=0;
+-        uint32_t widthMm=0,heightMm=0;
+-        if(getDotPitch(&pitch)==kIOReturnSuccess && pitch){widthMm=(uint32_t)(width*254ULL/pitch/10);heightMm=(uint32_t)(height*254ULL/pitch/10);}
++        const auto size=PongMacDisplayMode::physicalSize(pong_macos_display_landscape());
++        const uint32_t widthMm=size.width,heightMm=size.height;
+         edid[21]=(uint8_t)((widthMm+5)/10>255?255:(widthMm+5)/10);edid[22]=(uint8_t)((heightMm+5)/10>255?255:(heightMm+5)/10);
+         edid[23]=120;                          // gamma 2.2
+         edid[24]=0x02;                         // RGB 4:4:4; the preferred timing is the native mode

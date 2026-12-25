@@ -1,0 +1,79 @@
+diff --git a/osfmk/arm64/locore.s b/osfmk/arm64/locore.s
+--- a/osfmk/arm64/locore.s
++++ b/osfmk/arm64/locore.s
+@@ -625,8 +625,63 @@
+ 	mov		sp, x1
+ .endmacro
+ 
++#if defined(ARM64_BOARD_CONFIG_PONG) && !CONFIG_SPTM
++.macro PONG_RECORD_EARLY_SYNC_EXCEPTION
++	mrs		x0, TPIDR_EL1
++	cbnz		x0, Lpong_early_sync_done_\@
++	stp		x2, x3, [sp, #-16]!
++	mrs		x3, PAR_EL1
++	MOV64		x0, VM_KERNEL_LINK_ADDRESS
++	bic		x0, x0, #(ARM_TT_L2_SIZE - 1)
++	MOV64		x1, ARM_TT_L2_SIZE
++	sub		x0, x0, x1
++#if !__ARM_16K_PG__
++	MOV64		x1, 0x85400000
++	and		x1, x1, #(ARM_TT_L2_SIZE - 1)
++	add		x0, x0, x1
++#endif
++	at		s1e1w, x0
++	isb
++	mrs		x1, PAR_EL1
++	tbnz		x1, #0, Lpong_early_sync_restore_\@
++	and		x1, x1, #0x0000fffffffff000
++	mov		x2, #0x85400000
++	cmp		x1, x2
++	b.ne		Lpong_early_sync_restore_\@
++	ldr		w1, [x0, #12]
++	movz		w2, #0x4f50
++	movk		w2, #0x474e, lsl #16
++	cmp		w1, w2
++	b.ne		Lpong_early_sync_restore_\@
++	ldr		x1, [x0, #24]
++	sub		x1, x1, #6
++	cmp		x1, #13
++	b.hi		Lpong_early_sync_restore_\@
++	ldr		x1, [x0, #40]
++	cbnz		x1, Lpong_early_sync_restore_\@
++	mrs		x1, ESR_EL1
++	mrs		x2, FAR_EL1
++	str		x1, [x0, #32]
++	str		x2, [x0, #48]
++	mrs		x1, SPSR_EL1
++	mrs		x2, ELR_EL1
++	str		x1, [x0, #56]
++	str		x2, [x0, #40]
++	dc		cvac, x0
++	dsb		sy
++Lpong_early_sync_restore_\@:
++	msr		PAR_EL1, x3
++	isb
++	ldp		x2, x3, [sp], #16
++Lpong_early_sync_done_\@:
++.endmacro
++#endif
++
+ el1_sp0_synchronous_vector_long:
+ 	stp		x0, x1, [sp, #-16]!				// Save x0 and x1 to the exception stack
++#if defined(ARM64_BOARD_CONFIG_PONG) && !CONFIG_SPTM
++	PONG_RECORD_EARLY_SYNC_EXCEPTION
++#endif
+ 	mrs		x1, ESR_EL1							// Get the exception syndrome
+ 	/* If the stack pointer is corrupt, it will manifest either as a data abort
+ 	 * (syndrome 0x25) or a misaligned pointer (syndrome 0x26). We can check
+@@ -771,6 +820,11 @@
+ #endif /* CONFIG_SPTM */
+ 	CHECK_EXCEPTION_CRITICAL_REGION el1_sp1_synchronous_vector_long, Lel1_sp1_synchronous_vector_long_end, EXT(el1_sp1_synchronous_vector_long_spill_failed)
+ 	CHECK_EXCEPTION_STACK EXT(el1_sp1_synchronous_vector_long_spill_failed)
++#if defined(ARM64_BOARD_CONFIG_PONG) && !CONFIG_SPTM
++	stp		x0, x1, [sp, #-16]!
++	PONG_RECORD_EARLY_SYNC_EXCEPTION
++	ldp		x0, x1, [sp], #16
++#endif
+ #ifdef KERNEL_INTEGRITY_KTRR
+ 	b		check_ktrr_sctlr_trap
+ Lel1_sp1_synchronous_vector_continue:

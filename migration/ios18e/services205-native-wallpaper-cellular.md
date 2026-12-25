@@ -1,0 +1,21 @@
+# services205：原生壁纸预览、上游GMEM与蜂窝软件
+
+最新UniXNU main13e5973已完整合入本地，Core合并点9e24a67。重新fetch无新增主仓库提交；QcomBaseband仍dd0199c，Adreno740为6fa7bae，AdrenoMetal更新到e82788d（新增文档，不虚报新硬件修复）。保留本地Pong组件/arm64e profile，未PR/push，未覆盖设备workflow。
+
+## 壁纸与GPU
+
+204故障报告中，WeatherPoster的VFX在Dictionary._forceBridgeFromObjectiveC经swift_dynamicCastFailure退出。当前functionConstantsDictionary提供的是NSObject的NBFunctionConstant，无法满足真正的MTLFunctionConstant类转换。将它改为原生MTLFunctionConstant子类，保留真实AIR常量名称、index、type、required（同时兼容required/isRequired），没有造空元数据或绕过Swift断言。
+
+合入上游Mesa的GMEM memory-side swap修正：tile一侧保持shader颜色顺序，DRAM一侧保留实际图像的swap/mutability。撤掉Pong提前强制sysmem的分支，让符合几何/附件条件的memoryless pass走GMEM，避免在渲染线程为临时附件强制分配完整DRAM。保留原生A730、ABI1、2MiB GMEM和按应用页表，不使用A740固件或抢占寄存器。上游per-thread渲染模式入口同步，生产默认仍遵循现有策略，未执行颜色自测或性能基准。
+
+重新编译真实arm64e Turnip和Metal前端，保留174原生PAC Rust archive及callback rewrite，链接后4KiB签名。204的旧页表缓存drain和每应用3584MiB VA继续保留。
+
+## 基带与移动数据接口
+
+204已实际进入PAS7/8和QRTR；随后MPSS原厂错误为dog_hal_common.c:178 DOG detects stalled initialization。205新增真实QRTR本地服务注册/NEW_SERVER与NEW_LOOKUP处理，按GLINK实际意图/空间重试。端点64使用上游QcomQrtr的QMI定位器，从该Pong active modem_b七份原始jsn提取域/instance/服务元数据；有界队列保留暂时未发送的实际回复。只有真实请求处理器才公布本地端点，不声明远端域运行状态。
+
+原生22G100 CommCenter/helper及原始Mach端点启用cellular版本，非蜂窝重复Label停用。仅移除基于苹果DT baseband节点的加载选择门槛；保持真实二进制、原生权限/服务/transport错误，不返回伪造SIM、运营商、注册或移动数据成功。rmtfs/NV共享、IPA5.1/GSI和原生ABM尚需真实后端。
+
+## 安装
+
+使用REC中的当前OS作写入基线，仅写变更bands；Data128GB和SystemOS不动，用户关闭锁屏音效的偏好保留。正常定时重启关闭，panic自动REC保留。新候选启动后不由主机手动回REC。编译结果和实机结果分开记录。

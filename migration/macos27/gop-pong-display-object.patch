@@ -1,0 +1,120 @@
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -506,16 +506,19 @@ public:
+-    // The panel is already lit by the firmware's GOP framebuffer, which is the one thing the original code's power-state word (the "powered" word
+-    // of the state pair) is meant to say; the platform subclass that normally writes it is not part of this
+-    // port, so without it the user client's wait (selector 6) answers kIOReturnBusy forever and the compositor never presents. This is the
+-    // original state setter (the virtual the original code calls with this same request shape) with only the powered word named.
++    // The connected firmware framebuffer starts with scanout both requested and powered.
+     void announcePoweredByFirmware() {
+-        OriginalLegacyStateRequest request={1,0,0,1,1,{}};
+-        applyStateRequest(&request,false);
++        if(IOWorkLoop *loop=getWorkLoop())loop->runAction([](OSObject *owner,void *,void *,void *,void *)->IOReturn {
++            OriginalLegacyStateRequest request={0,1,0,1,1,{}};
++            return static_cast<NativeLegacyDisplay *>(owner)->applyStateRequest(&request,false);
++        },this);
+     }
+     bool start(IOService *provider) override {
+         if(!startDisplay(provider))return false;
+-        publishOneLayer();
+         startFenceTimer();
+-        startVsync();startDirect();return true;
++        startVsync();
++        startDirect();
++#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
++        attachDisplayObject();
++#endif
++        return true;
+     }
+     // CoreAnimation reads how many layers the display scans out from IOMFBNumLayers (MaxNumLayers). Without the property it may hand a
+     // full-screen layer (an app's Metal layer) to the display as a detached layer of its own, copied through the IOSurfaceAccelerator
+@@ -571,9 +574,8 @@ public:
+         unsigned enabled=0;PE_parse_boot_argn("offline-legacy-register",&enabled,sizeof(enabled));
+         if(enabled!=1)native_legacy_backend_guard(84,this,__builtin_return_address(0));
+-        // Nothing in the family publishes IOMFBDisplayRefresh (its platform subclass does), and without it the render server keeps its own
+-        // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, only when vsync asks for more.
+         unsigned hz=native_legacy_refresh_hz();
+-        if(primary && hz>60 && hz<=240)native_legacy_set_refresh_properties(this);
++        publishOneLayer();
++        if(primary && hz>0 && hz<=240)native_legacy_set_refresh_properties(this);
+         IOService::registerService(options);native_legacy_registration_observed(this);
+     }
+     bool isMainDisplay() override {return primary;}
+@@ -583,7 +586,7 @@ public:
+     bool getRefreshAttributes(uint64_t *words,bool fixed) override {
+         if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
+         unsigned hz=native_legacy_refresh_hz();
+-        if(hz<=60 || hz>240)return true;
++        if(!hz || hz>240)return true;
+         unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));
+         const uint64_t interval=(1ull<<32)/hz;
+         uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);
+@@ -1084,7 +1089,9 @@ public:
+                 if(!putNumber(attributes,"MaxHorizontalImageSize",(width*254ULL/pitch+50)/100) ||
+                    !putNumber(attributes,"MaxVerticalImageSize",(height*254ULL/pitch+50)/100))break;
+             }
+-            if(!putString(transport,"Upstream","Other") || !putString(transport,"Downstream","Other"))break;
++            if(!putString(transport,"Upstream","Other") ||
++               !putString(transport,"Downstream",primary?"MIPI":"Other") ||
++               (primary && (!setProperty("Location","Embedded") || !setProperty("built-in",true))))break;
+             if(!putNumber(source,"MaxSrcBufferWidth",16384) || !putNumber(source,"MaxSrcBufferHeight",16384) ||
+                !putNumber(source,"MaxSrcRectWidth",8192) || !putNumber(source,"MaxSrcRectTotal",0) ||
+                !putNumber(source,"IOMFBMaxCompressedSizeInBytes",0))break;
+@@ -1179,33 +1186,33 @@ public:
+         }
+         OSData *data=OSData::withBytes(edid,sizeof(edid));
+         if(!data)return;
+-        setProperty("NativeDisplayEDID",data);   // kept for the worker below, which attaches the display object
++        setProperty("NativeDisplayEDID",data);
+         data->release();
+-        retain();
+-        thread_t thread=nullptr;
+-        if(kernel_thread_start(attachDisplayObject,this,&thread)==KERN_SUCCESS)thread_deallocate(thread);
+-        else release();
+     }
+-    // The IODisplay class is IOGraphicsFamily's, loaded here if nothing has loaded it yet (outside the framebuffer's start).
+-    static void attachDisplayObject(void *context,wait_result_t) {
+-        NativeLegacyDisplay *self=static_cast<NativeLegacyDisplay *>(context);
++    void attachDisplayObject() {
++        auto *edid=OSDynamicCast(OSData,getProperty("NativeDisplayEDID"));
+         const OSReturn loaded=OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
+-        OSObject *object=(loaded==kOSReturnSuccess || loaded==kOSKextReturnStartStopError)?OSMetaClass::allocClassWithName("IODisplay"):nullptr;
+-        IOService *display=OSDynamicCast(IOService,object);
+-        OSData *edid=OSDynamicCast(OSData,self->getProperty("NativeDisplayEDID"));
+-        bool attached=false;
+-        if(display && edid && display->init()) {
+-            const uint8_t *bytes=static_cast<const uint8_t *>(edid->getBytesNoCopy());
+-            display->setProperty("IODisplayEDID",edid);
+-            display->setProperty("DisplayVendorID",(unsigned long long)(bytes[8]<<8|bytes[9]),32);
+-            display->setProperty("DisplayProductID",(unsigned long long)(bytes[10]|bytes[11]<<8),32);
+-            display->setName("NativeDisplay");
+-            attached=display->attach(self);
++        OSSharedPtr<OSObject> object(
++            (loaded==kOSReturnSuccess || loaded==kOSKextReturnStartStopError)?
++            OSMetaClass::allocClassWithName("AppleDisplay"):nullptr, OSNoRetain);
++        auto *display=OSDynamicCast(IOService,object.get());
++        if(!edid || edid->getLength()!=256 || !display || !display->init()) {
++            IOLog("Pong display SKIP: EDID=%u native AppleDisplay=%u kext=%d\n",
++                  unsigned(edid ? edid->getLength() : 0), unsigned(display!=nullptr), int(loaded));
++            return;
+         }
+-        IOLog("NativeLegacyDisplay: display object %s (kext %d)\n",attached?"attached":"not attached",(int)loaded);
+-        OSSafeReleaseNULL(object);
+-        self->release();
+-        thread_terminate(current_thread());
++        const auto *bytes=static_cast<const uint8_t *>(edid->getBytesNoCopy());
++        if(!display->setProperty("IODisplayEDID",edid) ||
++           !display->setProperty("DisplayVendorID", uint64_t(bytes[8]<<8|bytes[9]),32) ||
++           !display->setProperty("DisplayProductID", uint64_t(bytes[10]|bytes[11]<<8),32) ||
++           (primary && (!display->setProperty("Location","Embedded") ||
++                        !display->setProperty("built-in",true)))) {
++            IOLog("Pong display FAIL: native AppleDisplay properties refused\n");
++            return;
++        }
++        display->setName("NativeDisplay");
++        IOLog("Pong display %s: native AppleDisplay attachment, built-in=%u\n",
++              display->attach(this)?"PASS":"FAIL",unsigned(primary));
+     }
+     // Family slots whose IOMobileFramebufferLegacy code answers kIOReturnUnsupported and that macOS's display clients call to bring
+     // the display up, implemented as the virtual-machine display does. The mode is the one color and timing element published

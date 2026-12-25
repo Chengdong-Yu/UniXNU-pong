@@ -1,0 +1,25 @@
+# Copy to local.toml (ignored by Git). Paths below are examples, not inputs.
+# migrate-pong-format2.py adds local source overrides for the reproducible
+# SM8475 seed, this device kit and the selected Apple open source checkouts.
+[pong_build]
+arch = "arm64e"
+guest_build = "22G100"
+tree = "../build/Pong-iOS18.6.2-arm64e-native/tree"
+developer_dir = "/Applications/Xcode.app/Contents/Developer"
+volume_layout = "../private-inputs/volume-layout.json"
+sheng_source = "refer/native24/UniXNU-sheng"
+wifi_shared = "refer/native24/Ath12kWifi"
+wifi_linux = "refer/native24/linux-7.0.14"
+wifi_firmware = "out/ios18e/firmware/qca6490"
+# Run prepare-pong-wifi.py --serial <Pong REC serial> --out out/ios18e/firmware.
+# Keep its local-inputs.json next to qca6490; capture follows the active modem slot.
+audio_container = "out/ios18e/firmware/audio/tfa98xx.cnt"
+audio_clock_source = "out/ios18e/systemos/System/Library/Caches/com.apple.dyld"
+storage_source = "refer/native24/IOStorageFamily-323"
+
+[pong_native_ios18e]
+native_inputs = "../private-inputs/native-22G100"
+kernelcache = "../private-inputs/kernelcache.decompressed"
+unixnu = "../UniXNU"
+adreno_firmware = "../private-inputs/adreno730"
+volume_layout = "../private-inputs/volume-layout.json"

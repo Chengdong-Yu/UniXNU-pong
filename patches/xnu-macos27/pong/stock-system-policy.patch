@@ -1,0 +1,235 @@
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 0f494d5..d84bea6 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8618,8 +8618,7 @@ native_gpu_addon_install(proc_t p, user_addr_t scratch)
+ 		 * server's driver directory Audio/Plug-Ins/HAL). Both are written with the kernel's context, so a protected file can be
+ 		 * replaced on a later boot. */
+ 		const bool bundle_file = !strncmp(name, "GPUBundles/", sizeof("GPUBundles/") - 1);
+-		const bool library_file = bundle_file || !strncmp(name, "Library/", sizeof("Library/") - 1) ||
+-		    !strncmp(name, "Applications/", sizeof("Applications/") - 1);
++		const bool library_file = bundle_file || !strncmp(name, "Library/", sizeof("Library/") - 1);
+ 		snprintf(path, sizeof(path), bundle_file ? "/Library/%s" : library_file ? "/%s" : "/private/var/ngpu/%s", name);
+ 		vfs_context_t file_ctx = library_file ? vfs_context_kernel() : ctx;
+ #else
+@@ -8719,98 +8718,6 @@ native_cryptex_os_view(proc_t p, user_addr_t scratch)
+ 	}
+ 	native_cryptex_os_status = error;
+ }
+-/* The device answers MobileGestalt cached while the display gamut was P3: removed so they are worked out again from the device tree
+- * (now sRGB). 0 removed, ENOENT none there (already regenerated or never made). */
+-volatile int native_gestalt_cache_status = -1;
+-static void
+-native_gestalt_cache_drop(proc_t p, user_addr_t scratch)
+-{
+-	static const char cache[] = "/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/"
+-	    "com.apple.MobileGestalt.plist";
+-	struct unlink_args request = {.path = scratch + 0xc00};
+-	int32_t result = 0;
+-	int error = copyout(cache, request.path, sizeof(cache));
+-	if (!error) {
+-		error = unlink(p, &request, &result);
+-	}
+-	native_gestalt_cache_status = error;
+-}
+-/* LaunchServices' database of this Data store was built while /System/Cryptexes/OS led nowhere, so it never registered what lies behind
+- * it (WebKit's extensions among them) and lsd does not register system content again on a later boot of the same OS build. Its files
+- * are removed once, so lsd builds the database again with the path in place; the marker file keeps later boots from repeating it.
+- * Status for the boot log: files removed, or -2 done before, or -errno. */
+-#include <sys/dirent.h>
+-volatile int native_ls_store_status = -1;
+-static void
+-native_ls_store_drop(proc_t p, user_addr_t scratch)
+-{
+-	static const char marker[] = "/private/var/ngpu/ls-store-rebuilt-1";
+-	static const char caches[] = "/private/var/mobile/Containers/Data/InternalDaemon/5C583048-0C53-456F-B110-BB12068B787F/Library/Caches";
+-	static const char prefix[] = "com.apple.LaunchServices-";
+-	vfs_context_t ctx = vfs_context_current();
+-	vnode_t vp = NULLVP;
+-	if (!vnode_lookup(marker, 0, &vp, ctx)) {
+-		vnode_put(vp);
+-		native_ls_store_status = -2;
+-		return;
+-	}
+-	int error = vnode_lookup(caches, 0, &vp, ctx);
+-	if (error) {
+-		native_ls_store_status = -error;
+-		return;
+-	}
+-	char names[8][64];
+-	unsigned found = 0;
+-	char *buffer = kalloc_data(4096, Z_WAITOK);
+-	uio_t uio = buffer ? uio_create(1, 0, UIO_SYSSPACE, UIO_READ) : NULL;
+-	int eof = 0;
+-	while (uio && !eof && found < 8) {
+-		uio_reset(uio, uio_offset(uio), UIO_SYSSPACE, UIO_READ);
+-		uio_addiov(uio, CAST_USER_ADDR_T(buffer), 4096);
+-		int entries = 0;
+-		if ((error = VNOP_READDIR(vp, uio, 0, &eof, &entries, ctx))) {
+-			break;
+-		}
+-		const size_t used = 4096 - (size_t)uio_resid(uio);
+-		if (!used) {
+-			break;
+-		}
+-		for (size_t at = 0; at + sizeof(struct dirent) - sizeof(((struct dirent *)0)->d_name) <= used && found < 8;) {
+-			const struct dirent *entry = (const struct dirent *)(buffer + at);
+-			if (!entry->d_reclen) {
+-				break;
+-			}
+-			if (entry->d_namlen < sizeof(names[0]) && !strncmp(entry->d_name, prefix, sizeof(prefix) - 1)) {
+-				memcpy(names[found], entry->d_name, entry->d_namlen);
+-				names[found++][entry->d_namlen] = 0;
+-			}
+-			at += entry->d_reclen;
+-		}
+-	}
+-	if (uio) {
+-		uio_free(uio);
+-	}
+-	if (buffer) {
+-		kfree_data(buffer, 4096);
+-	}
+-	vnode_put(vp);
+-	if (error) {
+-		native_ls_store_status = -error;
+-		return;
+-	}
+-	int removed = 0;
+-	char path[192];
+-	for (unsigned i = 0; i < found; ++i) {
+-		snprintf(path, sizeof(path), "%s/%s", caches, names[i]);
+-		struct unlink_args request = {.path = scratch + 0xc00};
+-		int32_t result = 0;
+-		if (!copyout(path, request.path, strlen(path) + 1) && !unlink(p, &request, &result)) {
+-			removed++;
+-		}
+-	}
+-	(void)native_gpu_addon_write(marker, (const uint8_t *)"1\n", 2, 0644, ctx);
+-	native_ls_store_status = removed;
+-}
+ static void
+ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ {
+@@ -8839,8 +8746,6 @@ native_gpu_addon_prepare(proc_t p, user_addr_t scratch)
+ 	    "/Library/Wallpaper/Collections/iPadOS_17~ipad.wallpaperCollection/Wallpapers/7570.iPadOS_17_Flat-1024w-1366h@2x~ipad.wallpaper/"
+ 	    "7570.iPadOS_17_Flat_Background-1024w-1366h@2x~ipad.ca/J120.png", &native_gpu_addon3_stage, &native_gpu_addon3_status);
+ 	native_cryptex_os_view(p, scratch);
+-	native_gestalt_cache_drop(p, scratch);
+-	native_ls_store_drop(p, scratch);
+ }
+ 
+ /* The deletable system apps (Weather, Notes, Calendar, ...) ship in the OS volume's /private/var/staged_system_apps. A restore copies
+@@ -9442,44 +9347,11 @@ done:
+ }
+ #endif
+ 
+-/*
+- * System executables and libraries of the addon. A board whose hardware needs its own build of a system daemon (the Bluetooth
+- * daemon for a controller Apple's does not drive) ships it in the addon's sbin, and a library that daemon loads in the addon's lib;
+- * native_gpu_addon_install writes them to /private/var/ngpu/sbin and /private/var/ngpu/lib. Each directory that exists is shown
+- * read-only over /usr/sbin or /usr/lib as a union, so the system's own launchd jobs start the board's builds by their usual paths,
+- * the daemons load the library from a place their sandbox lets them map code from, and every other name still comes from the
+- * system volume. iPadOS does the same for its Bluetooth runtime. The files are trusted like any other: by the hashes the owner
+- * trust bundle carries. Never fatal; the results are logged.
+- */
+-volatile int native_owner_addon_sbin_status = -1;
+-static void native_owner_macos_addon_sbin(proc_t p, user_addr_t scratch);
+ /*
+  * gpu-addon=1: the payload's GPU addon is written into Data (native_gpu_addon_install, as on iPadOS); its Metal plugin goes to
+  * /Library/GPUBundles, protected for IOGPU's trust check (native_gpu_bundle_protect). The macOS bundle keeps Info.plist in
+  * Contents. The iPadOS addon's launchd jobs and wallpapers are not mounted. Never fatal; stage and status as native_gpu_addon_mount records them.
+  */
+-static void
+-native_owner_macos_addon_sbin(proc_t p, user_addr_t scratch)
+-{
+-	static const char *const binds[][2] = {{"/private/var/ngpu/lib", "/usr/lib"}, {"/private/var/ngpu/sbin", "/usr/sbin"}};
+-	int status = 0;
+-	for (size_t i = 0; i < sizeof(binds) / sizeof(binds[0]); ++i) {
+-		vnode_t directory = NULLVP;
+-		int error = vnode_lookup(binds[i][0], 0, &directory, vfs_context_current());
+-		if (error == ENOENT) {
+-			continue;   /* the addon ships nothing for this directory */
+-		}
+-		if (!error) {
+-			const int is_directory = vnode_vtype(directory) == VDIR;
+-			vnode_put(directory);
+-			error = is_directory ? native_cryptex_os_bind(p, scratch, binds[i][0], binds[i][1], MNT_UNION) : ENOTDIR;
+-		}
+-		printf("owner Data: addon %s over %s: %d\n", binds[i][0], binds[i][1], error);
+-		if (error && !status) status = error;
+-	}
+-	native_owner_addon_sbin_status = status;
+-}
+-
+ /*
+  * The system shader cache of the Metal plugin. The render server compiles the system's shader libraries ahead of use and every
+  * other process should read the results, but no path is both writable by the render server's sandbox and readable by the other
+@@ -9590,35 +9462,18 @@ native_owner_macos_gpu_addon(proc_t p, user_addr_t scratch)
+ 	printf("owner Data: GPU addon %d files, %d written, %d same, %d failed (%d); GPUBundles stage %d, status %d, protected %d (%d)\n",
+ 	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same, native_gpu_addon_failed, native_gpu_addon_error,
+ 	    native_gpu_addon_stage, native_gpu_addon_status, native_gpu_bundle_protected, native_gpu_bundle_protect_error);
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	extern void pong_macos_metal_bundle_ready(void) __attribute__((weak_import));
++	if (&pong_macos_metal_bundle_ready && native_gpu_addon_stage == 5 && !native_gpu_addon_status &&
++	    native_gpu_addon_files > 0 && !native_gpu_addon_error && !native_gpu_addon_failed &&
++	    native_gpu_addon_written + native_gpu_addon_same == native_gpu_addon_files && !native_gpu_bundle_protect_error) {
++		pong_macos_metal_bundle_ready();
++	}
++#endif
+ }
+ 
+ /* The owner Data mount of native_owner_data_prepare at the macOS mount point, then the firmlinks. The
+  * iPadOS layers it adds over the mounted Data (GPU addon, staged system apps) are not used here. */
+-/*
+- * apfs-boot-shim=1: launchd's boot tasks mount-phase-1/2 (RequireSuccess) run apfs_boot_util, which creates and mounts the
+- * root container's role volumes (VM first). The root container here is the unchanged, owner-verified OS image: System
+- * only, read-only. The payload's addon carries an owner apfs_boot_util (below bootshim/, its CDHash in the owner trust
+- * cache) that has nothing to mount; it is shown over apfs.fs/Contents/Resources as a read-only union, the other tools
+- * there stay the original ones. Never fatal; stage and status as native_gpu_addon_mount records them.
+- */
+-volatile int native_owner_boot_shim_stage = 0;
+-volatile int native_owner_boot_shim_status = -1;
+-static void
+-native_owner_macos_boot_shims(proc_t p, user_addr_t scratch)
+-{
+-	uint32_t enabled = 0;
+-	if (!PE_parse_boot_argn("apfs-boot-shim", &enabled, sizeof(enabled)) || enabled != 1) {
+-		return;
+-	}
+-	if (native_gpu_addon_files <= 0 || native_gpu_addon_failed > 0) native_gpu_addon_install(p, scratch);
+-	static const char source[] = "/private/var/ngpu/bootshim", point[] = "/System/Library/Filesystems/apfs.fs/Contents/Resources";
+-	native_gpu_addon_mount(p, scratch, 0xc00, source, sizeof(source), point, sizeof(point),
+-	    "/System/Library/Filesystems/apfs.fs/Contents/Resources/apfs_checkseal",
+-	    "/System/Library/Filesystems/apfs.fs/Contents/Resources/apfs_boot_util", &native_owner_boot_shim_stage,
+-	    &native_owner_boot_shim_status);
+-	printf("owner Data: apfs_boot_util shim stage %d, status %d\n", native_owner_boot_shim_stage, native_owner_boot_shim_status);
+-}
+-
+ /*
+  * boot-payload-release=1: the addon's memory goes back to the VM. The addon is boot memory of the loader's image
+  * (/chosen/memory-map/GpuAddon, 22 MiB with a Metal plugin), wired for the session. native_gpu_addon_install is its
+@@ -9730,9 +9585,7 @@ native_owner_macos_data_prepare(proc_t p, user_addr_t scratch)
+ 	if (!error) native_owner_macos_app_cryptex(p, scratch);
+ #endif
+ 	if (!error) native_owner_macos_gpu_addon(p, scratch);
+-	if (!error) native_owner_macos_addon_sbin(p, scratch);
+-	if (!error) native_owner_macos_boot_shims(p, scratch);
+ 	if (!error) native_gpu_addon_release();
+ 	if (!error) native_owner_macos_materialize_library_apple();
+ done:
+ 	if (data_root) vnode_put(data_root);
+@@ -9903,13 +9756,6 @@ load_init_program(proc_t p)
+ #endif
+ 	boot_progress_stage("Data mount returned");
+ 	if (data_error) panic("offline scratch Data mount failed: %d", data_error);
+-#if defined(XNU_BOOT_PROGRESS) && XNU_BOOT_PROGRESS
+-	extern int sheng_boot_watchdog_policy(void *, uint64_t);
+-	boot_progress_stage("temporary watchdog launch policy enter");
+-	int policy_error=sheng_boot_watchdog_policy(p, (uint64_t)scratch_addr);
+-	if (policy_error) panic("sheng watchdog launch policy failed: %d", policy_error);
+-	boot_progress_stage("temporary watchdog launch policy ready");
+-#endif
+ #endif
+ #if CONFIG_MEMORYSTATUS
+ 	(void) memorystatus_init_at_boot_snapshot();

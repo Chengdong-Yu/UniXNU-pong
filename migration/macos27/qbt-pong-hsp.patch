@@ -1,0 +1,36 @@
+diff --git a/qbt_linux.c b/qbt_linux.c
+--- a/qbt_linux.c
++++ b/qbt_linux.c
+@@ -94,16 +94,30 @@ int qbt_boot(struct qbt *q,uint32_t speed,const uint8_t address[6]) {
+     if(!__atomic_compare_exchange_n(&startup_owner,&expected,q,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return -EBUSY;
+     struct qbt_platform platform=q->ops;struct qbt_stats stats=q->stats;
+     memset(q,0,sizeof(*q));q->ops=platform;q->stats=stats;q->stats.tlv_sent=q->stats.tlv_acks=0;q->clock_on=true;q->info.baud=115200;q->info.state=1;
+     struct hci_dev h={.q=q,.dev={.q=q}};struct qca_btsoc_version version;
+-    int e=qca_read_soc_version(&h,&version,QCA_WCN7850);
++    int e=qca_read_soc_version(&h,&version,QCA_WCN6855);
++    if (e == -ETIMEDOUT) e=qca_read_soc_version(&h,&version,QCA_ROME);
++    const char *rampatch = NULL;
+     if(!e) {
+         q->info.product=version.product_id;q->info.soc=version.soc_id;q->info.rom=version.rom_ver;q->info.patch=version.patch_ver;
+-        if(speed!=115200)e=set_speed(q,speed,baud);
++        if ((version.product_id & 0xffff) == 0x13) {
++            if (version.rom_ver == 0x0200) rampatch = "hpbtfw20.tlv";
++            if (version.rom_ver == 0x0201) rampatch = "hpbtfw21.tlv";
++        }
++        if (!rampatch) e = -ENODEV;
++        if (!e && speed != 115200) e=set_speed(q,speed,baud);
+     }
+-    if(!e)e=qca_uart_setup(&h,baud,QCA_WCN7850,version,NULL,NULL);
++    if(!e)e=qca_uart_setup(&h,baud,QCA_WCN6855,version,NULL,rampatch);
+     if(!e) {
+         q->ibs=true;q->tx_state=QBT_ASLEEP;q->rx_awake=false;
+         bdaddr_t local;for(unsigned i=0;i<6;i++)local.b[i]=address[5-i];e=qca_set_bdaddr(&h,&local);
++        if (!e) {
++            uint8_t reply[7];
++            size_t length = sizeof(reply);
++            e = qbt_command(q, HCI_OP_READ_BD_ADDR, NULL, 0, 0, reply, &length);
++            if (!e && (length != sizeof(reply) || reply[0] ||
++                       memcmp(reply + 1, local.b, sizeof(local.b)))) e = -EIO;
++        }
+     }
+     __atomic_store_n(&startup_owner,NULL,__ATOMIC_RELEASE);q->info.error=e;q->info.state=e?3:2;

@@ -1,0 +1,27 @@
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -326,6 +326,11 @@
+ #endif
+ 
+ static inline void debug_fatal_panic_begin(void);
++#if defined(PONG)
++/* Prepared board reset, invoked only after complete native panic output. */
++void (*pong_panic_recovery_hook)(void);
++#endif
++
+ 
+ /* Debugger state */
+ atomic_int     debugger_cpu = DEBUGGER_NO_CPU;
+@@ -1641,6 +1646,12 @@
+ 
+ #endif /* CONFIG_KDP_INTERACTIVE_DEBUGGING */
+ 
++#if defined(PONG)
++	if (debugger_is_panic && pong_panic_recovery_hook != NULL) {
++		pong_panic_recovery_hook();
++	}
++#endif
++
+ 	if (!panicDebugging) {
+ 		kdp_machine_reboot_type(kPEPanicRestartCPU, debugger_panic_options);
+ 	}

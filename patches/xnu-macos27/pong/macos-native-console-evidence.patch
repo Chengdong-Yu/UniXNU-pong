@@ -1,0 +1,151 @@
+diff --git a/osfmk/arm/misc_protos.h b/osfmk/arm/misc_protos.h
+--- a/osfmk/arm/misc_protos.h
++++ b/osfmk/arm/misc_protos.h
+@@ -47,7 +47,19 @@
+ 
+ extern void arm_auxkc_init(void *mh, void *base);
+ 
++#if defined(ARM64_BOARD_CONFIG_PONG) && !CONFIG_SPTM
++extern void arm_vm_init(uint64_t memory_size, boot_args *args, volatile uint64_t *pong_boot_record);
++static inline __attribute__((always_inline)) void
++pong_arm_init_record(volatile uint64_t *record, uint64_t stage)
++{
++	if (record) {
++		record[3] = stage;
++		__asm__ volatile("dc cvac, %0\n\tdsb sy" :: "r" (record) : "memory");
++	}
++}
++#else
+ extern void arm_vm_init(uint64_t memory_size, boot_args *args);
++#endif
+ extern void arm_vm_prot_init(boot_args *args);
+ extern void arm_vm_prot_finalize(boot_args *args);
+ 
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -2173,7 +2173,11 @@
+ #define ARM64_PHYSMAP_SLIDE_MASK  (ARM64_PHYSMAP_SLIDE_RANGE - 1)
+ 
+ void
+-arm_vm_init(uint64_t memory_size, boot_args * args)
++arm_vm_init(uint64_t memory_size, boot_args *args
++#if defined(ARM64_BOARD_CONFIG_PONG)
++    , volatile uint64_t *pong_boot_record
++#endif
++    )
+ {
+ 	vm_map_address_t va_l1, va_l1_end;
+ 	tt_entry_t       *cpu_l1_tte;
+@@ -2188,6 +2192,9 @@
+ 	/*
+ 	 * Get the virtual and physical kernel-managed memory base from boot_args.
+ 	 */
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	pong_arm_init_record(pong_boot_record, 14);
++#endif
+ 	gVirtBase = args->virtBase;
+ 	gPhysBase = args->physBase;
+ #if KASAN
+@@ -2228,6 +2235,9 @@
+ 
+ 	// Slide the physical aperture to a random page-aligned location within the slide range
+ 	uint64_t physmap_slide = early_random() & ARM64_PHYSMAP_SLIDE_MASK & ~((uint64_t)PAGE_MASK);
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	pong_arm_init_record(pong_boot_record, 15);
++#endif
+ 	assert(physmap_slide < ARM64_PHYSMAP_SLIDE_RANGE);
+ 
+ 	physmap_base += physmap_slide;
+@@ -2319,6 +2329,9 @@
+ 	 * to trampoline to KVA. this requires only 3 pages to stay resident.
+ 	 */
+ 	first_avail_phys = avail_start = args->topOfKernelData;
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	pong_arm_init_record(pong_boot_record, 16);
++#endif
+ 	arm_vm_excluded_init(args);
+ 
+ #if defined(KERNEL_INTEGRITY_KTRR) || defined(KERNEL_INTEGRITY_CTRR) || defined(KERNEL_INTEGRITY_PV_CTRR)
+@@ -2502,6 +2515,9 @@
+ 	vm_prelink_sdata = segPRELINKDATAB;
+ 	vm_prelink_edata = segPRELINKDATAB + segSizePRELINKDATA;
+ 
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	pong_arm_init_record(pong_boot_record, 17);
++#endif
+ 	arm_vm_prot_init(args);
+ 
+ 	/*
+@@ -2542,7 +2558,13 @@
+ 	kasan_init();
+ #endif /* KASAN */
+ 
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	pong_arm_init_record(pong_boot_record, 18);
++#endif
+ 	arm_vm_physmap_init(args);
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	pong_arm_init_record(pong_boot_record, 19);
++#endif
+ 	set_mmu_ttb_alternate(cpu_ttep & TTBR_BADDR_MASK);
+ 
+ #if XNU_MONITOR
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -349,19 +349,6 @@
+  *		Function:		Runs on the boot CPU, once, on entry from iBoot.
+  */
+ 
+-#if defined(ARM64_BOARD_CONFIG_PONG)
+-/* The loader prepared the reserved record; start.s supplies the temporary
+- * TTBR1 alias. Inline so this is safe before the fileset is rebased. */
+-static inline __attribute__((always_inline)) void
+-pong_arm_init_record(volatile uint64_t *record, uint64_t stage)
+-{
+-	if (record) {
+-		record[3] = stage;
+-		__asm__ volatile("dc cvac, %0\n\tdsb sy" :: "r" (record) : "memory");
+-	}
+-}
+-#endif
+-
+ __startup_func
+ void
+ arm_init(
+@@ -629,7 +616,18 @@
+ #endif
+ 
+ 	boot_progress_stage("arm_vm_init enter");
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	bool pong_record_active = pong_boot_record != NULL;
++	arm_vm_init(xmaxmem, args, pong_boot_record);
++	/* arm_vm_init replaced the bootstrap TTBR1. Use an ordinary, bounded
++	 * I/O mapping for the same firmware-reserved persistent_ram page. */
++	if (pong_record_active) {
++		pong_boot_record = (volatile uint64_t *)ml_io_map_wcomb(0x85400000, PAGE_SIZE);
++		pong_arm_init_record(pong_boot_record, 20);
++	}
++#else
+ 	arm_vm_init(xmaxmem, args);
++#endif
+ 	boot_progress_stage("arm_vm_init returned");
+ 
+ 	if (debug_boot_arg) {
+@@ -689,6 +687,15 @@
+ 
+ 	/* setup console output */
+ 	PE_init_printf(FALSE);
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	if (pong_record_active) {
++		pong_arm_init_record(pong_boot_record, 21);
++	}
++	unsigned verbose = 0;
++	if (PE_parse_boot_argn("-v", &verbose, sizeof(verbose))) {
++		printf("Darwin XNU: VM initialized and native console attached\n");
++	}
++#endif
+ 
+ #if __arm64__
+ #if DEBUG

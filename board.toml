@@ -1,0 +1,147 @@
+schema_version = 2
+
+[arch]
+# Default 16 KiB CPU + 4 KiB GPU/SMMU hybrid mode (matching UniXNU-sheng).
+page_size = 16384
+
+[board]
+name = "pong"
+soc = "SM8475"
+soc_source = "sm8475"
+os_profile = "macos-27.3-26C5035r"
+description = "Nothing Phone (2) macOS 27.3 port"
+kit = "pong"
+
+[components]
+include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "RamBlock", "VerifiedRoot", "SoftwareAES", "GopFramebuffer"]
+
+[device_tree]
+source = "device:dts/pong.dts"
+include_dirs = ["soc:dts"]
+
+[userdata]
+# Pong LUN 0 GPT bounds, also enforced by the native transport.
+first_lba = 0x413248
+last_lba = 0x75a40ea
+lba_bytes = 4096
+
+[kernel]
+defconfig = "pong_macos_defconfig"
+config_fragments = ["arch:configs/common.config", "soc:configs/sm8475.config", "os:configs/macos.config"]
+patch_series = [
+  "device:patches/xnu-macos27/unixnu-arm64e.series",
+  "device:patches/xnu-macos27/sm8475.series",
+  "os:patches/xnu/series",
+  "device:patches/xnu-macos27/sheng.series",
+  "device:patches/xnu-macos27/pong.series",
+]
+archives = [
+  "build-corecrypto-14.py", "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform", "component:ArmCpu", "build-libpthread-kernel.py",
+  "build-pong-macos-storage.py", "build-pong-macos-aes.py", "build-pong-macos-hid.py",
+  "build-pong-macos-display.py", "build-pong-macos-a730.py", "build-pong-macos-cdc.py",
+  "build-pong-macos-usb-host.py --boot-firmware",
+  "build-pong-macos-network.py",
+  "build-pong-macos-bluetooth.py --boot-firmware",
+]
+
+[kernel.embedded_components]
+RamBlock = "build-pong-macos-storage.py"
+SoftwareAES = "build-pong-macos-aes.py"
+
+[firmware]
+config = "pong"
+dsc = "Platforms/Nothing/pongPkg/pong.dsc"
+fd = "Build/pongPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+patches = [
+  "Resources/MuPatches/Auth-Service.patch",
+  "Resources/MuPatches/Boot-Manager.patch", "Resources/MuPatches/Timer.patch", "Resources/MuPatches/Usb-Bus.patch",
+]
+packages = [
+  "{uefi}", "{tree}/package", "{tree}/drivers/DarwinBoot", "{edk2}",
+  "{uefi}/Platforms/Nothing", "{uefi}/Common/Mu", "{uefi}/Common/Mu_OEM_Sample",
+  "{uefi}/Silicon/Qualcomm", "{uefi}/Silicon/Silicium", "{uefi}/Silicium-ACPI",
+  "{uefi}/Silicium-ACPI/Platforms/Nothing", "{uefi}/Silicium-ACPI/Silicon/Qualcomm",
+]
+
+[firmware.defines]
+DEVICE_MODEL = "0"
+ENABLE_SECUREBOOT = "0"
+MEMORY_PROTECTION = "TRUE"
+SHIP_MODE = "FALSE"
+BUILDID_STRING = "UniXNU-Pong"
+PONG_INITRD_DISK_ENABLED = "1"
+
+[payload]
+title = "Pong macOS 27.3"
+boot_menu_theme = "oc-like"
+size_mib = 256
+dram_size = "0x300000000"
+kernel_args = ["-v", "debug=0x14e", "kt_fixed_zones=120", "use_contiguous_hint=0", "timebase-hz=24000000", "cs-lazy=1", "smp=1", "armcpu-self-ipi=1", "armcpu-edge=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "offline-legacy-phase=4", "no-lc=1", "vsync=120", "dpu-scanout=2", "pong-portrait=1", "fb-half=2", "fb-bgra=1", "ca-triple-buffer=1", "ci-mps=0", "gpu-owned-coherent=1", "gop-no-flush=1", "pong_dpu_keepawake=1", "pong_adreno_start=1", "pong_metal=1", "gpu-addon=1", "gpu-prime-system=0", "pong_ufs_readwrite=1", "data-persist=2", "pong_data_require_persist=1", "wdt=-1", "pong_usb=1", "pong_usb_keyboard=1", "pong_usb_host=1", "pong_adsp=2", "pong_wifi=1", "pong_bluetooth=1", "pong_battery=1", "pong_audio=1", "pong_slpi=1", "pong_backlight=1", "pong_panic_rec=1"]
+text_fixups = [
+  "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
+  "dyld_shared_cache_arm64e.03,5dfde50,c332082a,e303162a",
+  "appstoreagent,6d3388,412a009021801f91,c12a009021803391",
+  "dyld_shared_cache_arm64e.11,7389ac4,cbce2794,7bd32294",
+]
+root_policies = "{tree}/build/pong-source-storage/root-policies.bin"
+
+[payload.adt]
+chip_id = "6050"
+unique_chip_id = "required"
+owned_memory_size = "0x280000000"
+owned_memory_excluded_ranges = 64
+owned_memory_outside_ranges = 64
+owned_memory_outside_reserved = [
+  "0x80000000:0x8f4000", "0x80900000:0x4d00000", "0x85700000:0x2800000",
+  "0x88000000:0x391c000", "0x8ba00000:0x14a00000", "0xa6e00000:0x40000",
+  "0xa7605000:0x8000", "0xb8000000:0x2b00000", "0xe0600000:0x400000",
+  "0xe55f3000:0x10d000", "0xe8800000:0x8c00000", "0x100000000:0x740000000",
+]
+loader_inputs = true
+packed_data_ramdisk = true
+persistent_data = true
+
+[payload.adt.boot_files]
+pong-wifi = "{tree}/build/pong-macos-network/PongWifiFirmware.z"
+pong-adsp = "{tree}/build/pong-macos-usb-host/PongUsbAdspFirmware.z"
+pong-bluetooth = "{tree}/build/pong-macos-bluetooth/pong-bluetooth.bin"
+pong-slpi = "{tree}/build/pong-macos-cdc/PongSlpiFirmware.z"
+pong-sensors-seed = "{tree}/build/pong-macos-cdc/PongSensorsSeed.z"
+
+[adt.chosen.u32]
+display-scale = 2
+display-rotation = 0
+
+[adt.defaults.u32]
+"kern.maxvnodes" = 66560
+"sleep-disabled" = 1
+"vmm-present" = 1
+
+[adt.product.string]
+# Populates machdep.cpu.brand_string and System Information "Chip" line; hw.cpufamily stays 0.
+"product-soc-name" = "Snapdragon 8+ Gen 1"
+"artwork-display-gamut" = "sRGB"
+
+[payload.runtime]
+tool = "scripts/require-pong-macos-gpu-addon.py"
+target = "macos27"
+build = "26C5035r"
+trust_components = ["StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache"]
+data_seed_tool = "scripts/make-macos-data-seed.py"
+data_gib = 210
+skip_setup = false
+gpu_addon = true
+
+[payload.install]
+title = "Install and boot"
+confirm = "Initialize the persistent Data overlay from the installation seed?"
+confirm_titles = ["Initialize Data"]
+confirm_args = ["data-reset=1"]
+
+[bootimg.image]
+ramdisk_compression = "uefi-chunks"
+ramdisk_max_bytes = 117440512
+
+[package.defconfig]
+"macos-27.3-26C5035r" = "pong_macos_defconfig"

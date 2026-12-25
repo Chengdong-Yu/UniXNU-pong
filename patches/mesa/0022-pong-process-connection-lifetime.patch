@@ -1,0 +1,140 @@
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -43,6 +43,7 @@
+ static struct {
+    io_connect_t conn;
+    bool open;
++   unsigned users; /* enumeration and each live VkDevice own one real lease */
+    pthread_mutex_t lock;
+    /* Fences of the submissions still possibly in flight, oldest first (the kernel keeps at most eight jobs). */
+    uint32_t inflight[8];
+@@ -104,6 +105,11 @@
+ /* Each native process owns one IOKit connection and GPU address space.
+  * Every VkDevice must allocate from this same range owner. Device-local
+  * allocators could return an address still mapped by another VkDevice. */
++static pthread_mutex_t darwin_connection_lock = PTHREAD_MUTEX_INITIALIZER;
++struct darwin_connection_guard {
++   darwin_connection_guard() { pthread_mutex_lock(&darwin_connection_lock); }
++   ~darwin_connection_guard() { pthread_mutex_unlock(&darwin_connection_lock); }
++};
+ static struct darwin_va darwin_process_va;
+ static pthread_mutex_t darwin_process_va_lock = PTHREAD_MUTEX_INITIALIZER;
+ static uint64_t darwin_va_holes(void)
+@@ -116,6 +122,7 @@
+ 
+ struct darwin_retire_state {
+    pthread_mutex_t lock;
++   struct darwin_retire_state *quarantined_next;
+    struct darwin_retired_bo *entries;   /* a ring of `capacity` records, grown when full */
+    unsigned capacity, head, count;
+    VkResult failure;
+@@ -126,6 +133,8 @@
+    uint32_t pressure_seen;
+    struct darwin_bo_cache_stats cache_stats;
+ };
++static pthread_mutex_t darwin_quarantine_lock = PTHREAD_MUTEX_INITIALIZER;
++static struct darwin_retire_state *darwin_quarantined;
+ static struct darwin_retire_state *darwin_stats_state;   /* for tu_darwin_bo_cache_stats */
+ 
+ extern "C" __attribute__((visibility("default"))) void tu_darwin_bo_cache_stats(uint64_t out[8]);
+@@ -271,6 +280,12 @@
+ static VkResult
+ dw_open_connection(struct tu_instance *instance)
+ {
++   darwin_connection_guard ownership;
++   if (dw.open) {
++      if (dw.users == UINT_MAX) return VK_ERROR_TOO_MANY_OBJECTS;
++      ++dw.users;
++      return VK_SUCCESS;
++   }
+    /* TU_DARWIN_SERVICE names the IOKit service (default: the AGX accelerator the original Metal discovery finds), TU_DARWIN_OPEN_TYPE its open
+     * type (default 0x4147, the type the driver serves to the plugin). NativeAdrenoGpuPublished with type 0 is the unsandboxed direct form. */
+    const char *service_name = getenv("TU_DARWIN_SERVICE");
+@@ -311,6 +326,7 @@
+                                "NativeAdreno query failed: 0x%x", kr);
+    }
+    dw.open = true;
++   dw.users = 1;
+    dw.inflight_count = 0;
+    dw.last_fence = 0;
+    (void)tu_darwin_set_priority(UINT32_MAX,UINT32_MAX);
+@@ -320,7 +336,8 @@
+ static void
+ dw_close_connection(void)
+ {
+-   if (dw.open) {
++   darwin_connection_guard ownership;
++   if (dw.open && dw.users && --dw.users == 0) {
+       IOServiceClose(dw.conn);
+       dw.conn = 0;
+       dw.open = false;
+@@ -1544,12 +1561,10 @@
+ darwin_device_init(struct tu_device *dev)
+ {
+    dev->fd = -1;
+-   /* The enumeration probe closed its connection; take the single slot for this device. */
+-   if (!dw.open) {
+-      VkResult result = dw_open_connection(dev->physical_device->instance);
+-      if (result != VK_SUCCESS)
+-         return result;
+-   }
++   /* Every device takes its own lease. Enumeration and another device
++    * must never replace/close the process connection beneath live BOs. */
++   VkResult opened = dw_open_connection(dev->physical_device->instance);
++   if (opened != VK_SUCCESS) return opened;
+    struct darwin_retire_state *retire = (struct darwin_retire_state *)
+       vk_zalloc(&dev->vk.alloc, sizeof(*retire), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+    if (!retire) {
+@@ -1571,25 +1586,37 @@
+ static void
+ darwin_device_finish(struct tu_device *dev)
+ {
+-   /* Closing the connection makes the kernel drain the GPU and free every object this client created. */
+-   dw_close_connection();
+    struct darwin_retire_state *retire = (struct darwin_retire_state *)dev->darwin_retire;
+    if (retire) {
+-      /* Some CreateDevice failure paths already destroyed the VMA heap/mutex.
+-       * Never return ranges here: they are either gone or about to be destroyed. */
+-      if (debug_get_bool_option("TU_DARWIN_RETIRE_TRACE", false))
+-         mesa_logi("darwin BO retirement: enqueued=%llu reaped=%llu pending-at-close=%u pressure=%llu",
+-                   (unsigned long long)retire->enqueued, (unsigned long long)retire->reaped,
+-                   retire->count, (unsigned long long)retire->pressure_waits);
+-      if (retire->cache_stats.lookups)
+-         darwin_cache_log(retire);
+-      darwin_stats_state = NULL;
+-      pthread_mutex_destroy(&retire->lock);
+-      free(retire->entries);
+-      free(retire->cache);
+-      vk_free(&dev->vk.alloc, retire);
++      pthread_mutex_lock(&retire->lock);
++      /* Device destruction requires its commands idle. Observe actual
++       * fences and release only this device's retired/cache ownership. */
++      for (unsigned i = 0; i < retire->count; ++i)
++         retire->entries[(retire->head + i) % retire->capacity].cacheable = false;
++      (void)darwin_reap_locked(dev, retire);
++      (void)darwin_cache_flush(dev, retire);
++      const bool uncertain = retire->count || retire->cache_count;
++      pthread_mutex_unlock(&retire->lock);
++      if (retire->cache_stats.lookups) darwin_cache_log(retire);
++      if (darwin_stats_state == retire) darwin_stats_state = NULL;
++      if (uncertain) {
++         /* Keep uncertain handles/IOVAs represented for process lifetime.
++          * Another live device still owns the shared native connection.
++          * No range is recycled without actual native BoFree completion. */
++         pthread_mutex_lock(&darwin_quarantine_lock);
++         retire->quarantined_next = darwin_quarantined;
++         darwin_quarantined = retire;
++         pthread_mutex_unlock(&darwin_quarantine_lock);
++      } else {
++         pthread_mutex_destroy(&retire->lock);
++         free(retire->entries);
++         free(retire->cache);
++         vk_free(&dev->vk.alloc, retire);
++      }
+       dev->darwin_retire = NULL;
+    }
++   /* Only the last real enumeration/device lease closes the connection. */
++   dw_close_connection();
+ }
+ 
+ static int

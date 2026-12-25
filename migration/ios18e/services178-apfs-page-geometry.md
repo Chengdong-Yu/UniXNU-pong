@@ -1,0 +1,28 @@
+# APFS pagein 与原生页参数导入
+
+services177 的 REC 记录确认：原生 OS 和 SystemOS 均挂载完成；128GB Data以读写方式挂载到/private/var。ADSP进入stage13、TFA9873发布、Pong固件完成QCA6490初始化和真实扫描。启动失败点是加载/pong/init时的APFS代码页读取：pl_offset8192、f_offset4096、size28672、file size70832，错误EINVAL(22)。不是根卷未挂载，也没有本轮UFS读错误。
+
+## 真正的页参数错误
+
+22G100 APFS没有在此路径硬编码16KiB页：它通过GOT读取公开XNU的PAGE_SHIFT_CONST，然后计算UPL页数与偏移。此前导入匹配把该零初始化常量错误识别为_mach_host_subsystem，来源是RELEASE/DEVELOPMENT常量区的相对对象位置推断；仅有名字和导入闭合不构成正确性的证明。APFS据此得到无效的页参数，后续原生cluster_pagein保留的参数检查拒绝请求。
+
+新派生器不保存原版二进制地址：从同版原生arm_init中识别连续MOV14/ADRP/STR32的两次实际存储，按公开源码确定PAGE_SHIFT_CONST和page_shift_user32，再独立要求APFS的GOT消费者存在。最终目标使用本次源码内核的真实命名变量；它们由Pong启动初始化为12，没有离线改成常数，也没有关闭PAC。
+
+APFS的29个函数、51个访问点共用此导入，故修正同时覆盖相关页读入、页写出和UPL运算。原cluster_pagein的边界/对齐/EOF检查、真实UPL提交和错误均保持。未将EINVAL改为成功，没有复制未读入的页，也没有盲目替换APFS中的所有16384常数。page_size/page_mask和其余APFS数据导入另行检查，VNOP描述符和原生类导入仍保留。
+
+源映射阶段在图传播之前设置语义确认的页变量，后续猜测不能覆盖。规划及最终打包再次派生并要求实际绑定一致，不再允许旧的错误map生成镜像。
+
+## 其他APFS路径
+
+- 继续保留services177的通用IOStorage匹配与GPT/raw APFS格式处理，OS/SystemOS/Data挂载已由实际日志确认。
+- 新SystemOS中的原生cache为arm64e；内核已有缓存目录设置保持，原来仅用于诊断的arm64主文件探测按编译架构改为arm64e，消除错误的ENOENT提示。没有恢复曾导致Safari/壁纸挂起的全局dyld路径拦截。
+- Data的unclean-unmount日志后已完成真实checkpoint/spaceman恢复并mount-complete；不关闭APFS恢复或日志来掩盖它。
+- 当前开发根为已授权修改的只读非sealed卷，保留现有显式development根策略；snapshot查找消息与rootauth80之后都已实际mount-complete，不能将这些前序信息误作当前pagein失败。
+
+本轮仅修改内核/集合绑定与架构相关cache探测，不需要重新写系统卷。128GB Data、软件包/配对与用户关闭锁屏音效的设置均保持；不发布PR或更改workflow。编译、27组件绑定和后续实际启动结果分别记录。
+
+## 构建与部署
+
+完整DEVELOPMENT arm64e内核已编译，27个组件导入未解析项为0。规划及打包均重新确认两个实际页变量的绑定，并保留必要存储匹配字典。services178临时启动已执行，Sending2.709s、Booting8.326s均OKAY；设备init/APFS结果待USB记录确认，不能将Fastboot成功当作用户态启动成功。
+
+后续设备证据：services178 已实际越过 APFS pagein，static22G100 arm64e helper成功执行，三卷挂载与 cache 主文件探测成功。原生 launchd.ios 进入dyld后因共享缓存认证指针仍是原始v5链式编码而SIGBUS，PID1退出引发panic；该故障在services179独立处理，不再归因于APFS文件读入。

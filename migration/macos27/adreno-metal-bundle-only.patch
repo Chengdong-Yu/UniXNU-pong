@@ -1,0 +1,22 @@
+diff --git a/scripts/build-adreno-metal-plugin.py b/scripts/build-adreno-metal-plugin.py
+index 2b669894..6aa117b0 100644
+--- a/scripts/build-adreno-metal-plugin.py
++++ b/scripts/build-adreno-metal-plugin.py
+@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
+ # --target macos27: the arm64e build for macOS 27 (26C5035r), in the macOS bundle layout (Contents/MacOS).
+ parser = argparse.ArgumentParser(description=__doc__)
+ parser.add_argument('--target', choices=('ios', 'ios27', 'macos27'), default='ios')
++parser.add_argument('--bundle-only', action='store_true', help='build only the Metal plugin and Turnip dylib')
+ parser.add_argument('--no-replay', action='store_true', help='omit the optional host simulation capture used by diagnostic probes')
+ parser.add_argument('--translator-source', type=Path, help='use an existing pinned and patched translator checkout')
+ parser.add_argument('--reuse-bridge', action='store_true', help='reuse the matching Rust archive for a frontend relink')
+@@ -154,6 +155,9 @@ assert re.search(r'^Page size=4096$', detail, re.M), 'the signature must use 4 K
+ header = exe.read_bytes()[:16]
+ magic, cputype, subtype = int.from_bytes(header[0:4], 'little'), int.from_bytes(header[4:8], 'little'), int.from_bytes(header[8:12], 'little')
+ assert (magic, cputype, subtype & 0xffffff) == (0xfeedfacf, 0x100000c, 2 if IOS27 else 0), 'expected an arm64e (27) or ARM64 (17) Mach-O'
++if args.bundle_only:
++    print('PASS: Adreno plugin and Turnip built and signed', cdhash, turnip_cdhash)
++    raise SystemExit(0)
+ # The probe daemon (launchd starts it as an owner job). The original platform sandbox policy refuses IOServiceOpen for any user-client class
+ # a process has not been granted (the same refusal an unentitled consumer got in the offline owner tests), so it carries exactly the grant that
+ # worked there: com.apple.security.iokit-user-client-class naming the one class it opens, plus no-container.

@@ -1,0 +1,31 @@
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -230,5 +230,8 @@
+ static constexpr uint64_t kDisplayColorID=100,kDisplayTimingID=1000;
+ #endif
++extern "C" void pong_macos_display_uuid(char *text);
++
+ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     OSDeclareDefaultStructors(NativeLegacyDisplay)
++    friend void pong_macos_display_uuid(char *text);
+     IOMemoryMap *bootMapping=nullptr;
+@@ -1209,6 +1212,5 @@
+         {
+-            uint8_t u[16];containerID(u);char text[37];
+-            snprintf(text,sizeof(text),"%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",u[0],u[1],u[2],u[3],u[4],u[5],u[6],u[7],
+-                     u[8],u[9],u[10],u[11],u[12],u[13],u[14],u[15]);
++            char text[37];
++            pong_macos_display_uuid(text);
+             setProperty("IOMFBUUID",text);
+         }
+@@ -1266,3 +1268,10 @@
+ };
++extern "C" void pong_macos_display_uuid(char *text) {
++    uint8_t bytes[16];
++    NativeLegacyDisplay::containerID(bytes);
++    snprintf(text,37,"%02X%02X%02X%02X-%02X%02X-%02X%02X-%02X%02X-%02X%02X%02X%02X%02X%02X",
++             bytes[0],bytes[1],bytes[2],bytes[3],bytes[4],bytes[5],bytes[6],bytes[7],
++             bytes[8],bytes[9],bytes[10],bytes[11],bytes[12],bytes[13],bytes[14],bytes[15]);
++}
+ OSDefineMetaClassAndStructors(NativeLegacyDisplay,IOMobileFramebufferLegacy)
+ IOService *native_legacy_display_allocate(void) {return new NativeLegacyDisplay;}

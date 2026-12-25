@@ -1,0 +1,21 @@
+# 原生ABM交接实际Pong固件所有者
+
+230寄存器查询已经实际通过，但native performBootup成功返回的字典没有done，导致ABM重复进入Apple固件启动工作流。Pong的固件已由PAS4认证并持续运行，真实SMP2P和44个QRTR服务存在，DMS固件/IMEI请求成功。Apple输入与实际Pong固件不是同一执行对象。
+
+新增root-owned明确策略`pong-cape-22G100-actual-pas-boot-owner`，仅用于22G100 CommCenter的成功performBootup命令。内核从现有实际PAS/SMP2P/QRTR所有者发布三项状态，offline同时撤销；用户态还核对真实DMS应答产生的非空版本，并通过原生板级UserClient只读selector11/3重新核对当前PAS和ready，避免只使用过期注册属性。
+
+只有原生BBUpdaterExecCommand本身成功、无CFError、输出字典缺done且上述物理条件全部成立时，将启动完成交接到实际Pong固件所有者。保留原字典其余字段、另存有界非敏感原始状态，并明确PongStartupBackend。失败、更新、查询、票据、签名、证书以及SIM/NAS/WDS结果均不修改。不声称Apple镜像在X65上执行，也不把实际固件已启动等同于无线电ONLINE或数据可用。
+
+231普通dyld interpose未命中原生缓存内的直接调用，未产生观察记录。232使用同版libBBUpdaterDynamic UUID8d99eb0a8c7d310bace3504c528f5ed3，精确导出入口offset0x10fff4及4条PAC/栈prologue比对，保留原生trampoline和PAC。该入口跨4KiB页边界，保护两个实际涉及页面；不假定16KiB页、不修改邻接函数。回调仅进程私有COW，不写原版Apple文件。
+
+本次仍保留229 USB电源触发/QUP5归属、230寄存器ABI、真实IMEI、Data128、Glyph、WiFi、GPU/音频及全部用户偏好。无PR/push。IPA5.1/GSI3.0的真实数据通路仍需接入。
+
+## 232 实机结果与233进一步适配
+
+实际匹配的导出入口修补已生效：REC取得11条真实BBUpdater命令结果，全部原生返回成功、无CFError；输出8个键，done实际存在且为false（前版只允许缺键，因此没有执行交接）。233按这条精确状态增加false情形，依旧要求实时PAS/SMP2P/QRTR与真实DMS应答，保留原输出日志和全部身份/认证字段，不笼统改写失败结果。USB配对/diagnostics仍成功，4轮抓取后串口自动REC与ADB实际确认。
+
+同时按用户要求接通原生MobileGestalt的IMEI字符串/对象专用getter；只使用实际DMS号码，缺失时调用原生trampoline，不伪造第二IMEI。专用对象getter的第4条为ADRP，搬移时解析原PC并通过owned literal恢复真实目标，不把PC-relative原指令盲复制到新页。
+
+UIM卡状态改为完整有界解析卡记录和可变AID/应用长度，发布实际卡槽数、卡状态/错误，并每30秒重新读取。只有有效匹配物理回复才更新，不把缺卡改成已插卡，不从网络注册失败猜测SIM状态。
+
+本机显示身份是美版iPhone17,2，但Pong有实际物理SIM卡槽。233只对Pong原生cellular消费者将DeviceHasEmbeddedSIMOnlyBoard设为false，防止美版软件presentation掩盖物理卡槽；不凭此宣布双SIM已激活或eSIM可用。精确核对22G100 typed getter offset0x38c50的PAC prologue后适配，保留未知机型原生路径。

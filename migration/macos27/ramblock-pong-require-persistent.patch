@@ -1,0 +1,32 @@
+diff --git a/NativeRamBlock.cpp b/NativeRamBlock.cpp
+--- a/NativeRamBlock.cpp
++++ b/NativeRamBlock.cpp
+@@ -372,6 +372,14 @@
+     IOLockUnlock(gate);
+   }
+ 
++  bool hasWritableStore() {
++    if (!gate) return false;
++    IOLockLock(gate);
++    const bool ready = online && direct && overlay.active && !overlay.readOnly;
++    IOLockUnlock(gate);
++    return ready;
++  }
++
+   bool available() const { return online && (memory || sparse.pages || isBig) && capacity; }
+   bool seedInfo(uint64_t *base,uint64_t *bytes,uint8_t hash[32]) {
+     if(!gate || !base || !bytes || !hash)return false;
+@@ -799,6 +807,13 @@
+   if (matches > 1) return VolumeSeedMatch::Rejected;
+   if (!selected || !selected->seedInfo(&base,&bytes,hash)) return VolumeSeedMatch::Pending;
+   selected->attachStore();
++  uint32_t required = 0;
++  if (PE_parse_boot_argn("pong_data_require_persist", &required, sizeof(required)) && required == 1 &&
++      !selected->hasWritableStore()) {
++    if (&pong_boot_checkpoint) pong_boot_checkpoint("Pong Data FAIL: matching writable UFS overlay required");
++    IOLog("Pong Data: refusing to mount without the matching writable UFS overlay\n");
++    return VolumeSeedMatch::Rejected;
++  }
+   *device = candidate;
+   strlcpy(path, candidatePath, size);
+   if(seedBase)*seedBase=base;

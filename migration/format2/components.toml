@@ -1,0 +1,19 @@
+
+[[component]]
+id = "PongPlatform24"
+kind = "kit"
+function = "Pong SM8475 platform aggregate, including A730, QCA6490, storage, input and power"
+scope = "device"
+repository = "https://github.com/Chengdong-Yu/UniXNU-pong.git"
+revision = "f62243e56a30472deed9112631b2480ab461df3e"
+path = "kits/PongPlatform24"
+hardware = ["SM8475", "Adreno730", "QCA6490", "TFA9873", "Goodix Berlin-D"]
+os_abi = ["ipados-18.7.10-22H374", "ios-18.6.2-22G100"]
+board_dependencies = ["Pong Android DT", "Pong modem/vendor firmware", "Selected OS profile kernelcache and dyld cache (22G100 for native arm64e)"]
+verified_devices = []
+dependencies = []
+source_files = ["drivers/ArmCpu/ArmCpu.cpp", "drivers/PongWifi/PongWifiPlatform.cpp", "drivers/PongPower/PongAudio.cpp"]
+runtime_identifiers = ["NativeAdreno", "PongAudio", "PongAudioUserClient", "PongUfsBlock", "DarwinBoot24.efi"]
+build_stage = "kernel"
+build = ["{component}/scripts/build-pong-profile-kernel.py", "--source", "{component}", "--artifact-dir", "{out}/kernel"]
+outputs = ["kernel/mach.development.pong"]

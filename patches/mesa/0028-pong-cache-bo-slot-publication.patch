@@ -1,0 +1,18 @@
+--- a/src/freedreno/vulkan/tu_knl_darwin.cc
++++ b/src/freedreno/vulkan/tu_knl_darwin.cc
+@@ -1255,10 +1255,12 @@
+        * and view; connection teardown must drain them, even if this record cannot fit. */
+       retire->failure = vk_device_set_lost(&dev->vk, "deferred BO queue cannot grow; retaining native allocation");
+    }
++   /* The native allocation may already be in retire->cache. Clear the
++    * sparse BO slot before a cache getter can publish a new tu_bo there.
++    * Clearing after unlock races the getter's initialization and erases
++    * its live handle/IOVA (Pong: submit handle0 after screen wake). */
++   memset(bo, 0, sizeof(*bo));
+    pthread_mutex_unlock(&retire->lock);
+-
+-   /* The BO structs live in a sparse array: zero the entry to mark it free. */
+-   memset(bo, 0, sizeof(*bo));
+ 
+    u_rwlock_rdunlock(&dev->dma_bo_lock);
+ }

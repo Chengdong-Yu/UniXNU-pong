@@ -1,0 +1,37 @@
+{
+  "board": "pong",
+  "soc": "SM8475",
+  "chip": "AW20036",
+  "QUP": "wrapper0 SE5",
+  "register_base": "0x994000",
+  "i2c_address": "0x3a",
+  "sda_gpio": 207,
+  "scl_gpio": 206,
+  "mux": 1,
+  "hwen_gpio": 44,
+  "hwen_active_high": true,
+  "irq_gpio": 60,
+  "stock_current_code": 5,
+  "fade": 128,
+  "wake_policy": "SLPCR0 then1ms before display SRAM pages; vendor page4 paired DIM/FADE",
+  "firmware_input_required": false,
+  "boot_argument_disable": "pong_glyph=0",
+  "sources": [
+    "Pong actual DT",
+    "NothingOSS SM8475 c402fcdb3a1523d10b15ef1123bced45456f7592",
+    "User AW20036_Driver_Qcom_v1.5.0 source and config",
+    "AWINIC AW20036 V1.5 datasheet"
+  ],
+  "device221": {
+    "chip_id": "0x18",
+    "i2c_accepted": true,
+    "user_saw_light": false,
+    "cause": "display pages written while sleeping; ACK did not mean SRAM update"
+  },
+  "device222": {
+    "observed": true,
+    "wake_fixed": true,
+    "display_write_layout": "page4: DIM[n*2],FADE[n*2+1] only after SLPCR=0 plus1ms",
+    "user_confirmed_all_segments_lit": true
+  }
+}

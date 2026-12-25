@@ -1,0 +1,11 @@
+# 设置与电话白屏：QMI回调崩溃循环
+
+235实际QMUX1/2已经分别打开，验证上游家族匹配修复有效。随后CommCenter在ATCS.QMux.queue(qmux2)反复SIGTRAP。REC读取本轮CommCenter-2026-11-08-111600.ips，fault线程经qmi::Transaction::invoke进入_ATCSException::triggerAssertion和ATCSAssertsToABMAssert。Preferences本轮stackshot主线程在CellularPlanManager、SettingsCellularUI的同步NSXPC调用等待，证实界面白屏与后端蜂窝服务不稳定直接相关，不隐藏蜂窝菜单或压制原生断言。
+
+按公开libqmi CTL格式补本地SetInstanceID0x20协商与实际桥通道LinkID应答，解析必需TLV和长度；不把radio/data命令伪造成成功。运营商配置最终回复与FileTransferStatus改成两帧预分配后原子排队，内存不足不能先发送ACK再返回失败。
+
+为捕获已定位断言的具体静态条件，在精确22G100 libATCommandStudioDynamic UUID与prologue核对后记录原始源文件、行号和断言条件，然后继续原生fatal处理。进程私有COW/PAC trampoline，不修改原始Apple文件，不输出QMI载荷、SIM或IMEI内容。现有原生启动交接、通道匹配、真实SIM状态与IMEI保留。
+
+目标为修复真实回调/协议差异，使CommCenter稳定响应设置和电话；不是返回虚假SIM激活或网络注册。下一轮核对具体CTL头、断言来源和原生应用是否恢复，实际结果分开记录。Data128与USB/Glyph/WiFi/GPU/音频保留，无PR/push。
+
+另补CTL GetVersionInfo的本地真实CTL版本与所有唯一实际QRTR服务，取消reference32项返回截断，避免当前43服务modem后发布的端点消失；没有虚构未发现的物理服务。保留完整原生错误路径。最终源码的构建、映射与实机日志分别记录。

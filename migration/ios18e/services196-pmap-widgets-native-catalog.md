@@ -1,0 +1,21 @@
+# services196：实际panic、内存回退与系统应用
+
+195实际USB/pstore确认locale=zh_CN、language=zh-Hans-CN、timezone=Asia/Singapore。195再次捕获与194同一pmap页表回收preemption timeout，PC回溯在pmap_tte_remove解锁恢复抢占处。不是GPU CP/SMMU故障；没有扩大超时或移除真实panic。
+
+Pong原生4K叶表512项，现沿XNU自身已有XR小批次结构，将本机pmap_remove_options每批限制为32页；每批仍走真实PTE/PVH/ledger/TLBI协议，释放pmap锁，下一批重新获取。保留原生范围边界、完整页表释放和并发disconnect检查。当前DEVELOPMENT arm64e全内核编译、27组件native引用闭包成功。
+
+用户要求恢复此前内存分配：GPU客户端窗口改回既有版本界限（合成器1GiB、后续原分段），撤销所有连接各取3584MiB的策略。保留独立页表、真实物理分配/提交/隔离/回收，不退回共用活跃TTBR或假显存。系统memsize与原生VM/jetsam策略不全局放开。
+
+小组件/chronod日志的具体失败是两个原生媒体转换bundle被当作独立XPCService创建；22G100原包XPCService=false，实际由同名launchd MachService提供。只针对这两个确切名称适配NSXPCConnection到真实Mach端点，保留原生接口、消息和连接失败。chronod、原生WidgetRenderer_Default、PosterBoard注入；不改其他XPC服务。
+
+实际Data安装了39/41个同版可移除系统应用，AppleVisionProApp和Image Playground仍未通过原生安装能力门控。OS全部内置目录/identifier与同版restore核对，缺文件才从同版原包补；另添加mobile用户的原生LaunchServices核对注册任务，要求实际bundleURL/有效proxy，不写虚假安装marker或图标。可移除应用由SystemAppMigrator持有，保留原生capability检查。229个native目录记录用于核对，不等于所有应用能力均可用。
+
+基带控制归档195仍保留，未发布无后端的在线AppleBaseband。保留锁音关闭偏好、配对、128GB Data、亮度和输入。
+
+用户最新要求：panic-only自动回REC开启；普通定时器关闭；主机只读抓日志，不主动发送重启。OS仅写修改band，不跑测试、benchmark、镜像hash或回读核对；不建PR或上传。
+
+同版AppleVisionProApp仅要求arm64，Image Playground还要求真实DeviceSupportsGenerativeModelSystems能力。登记任务对未装的原生staged bundle向LS原生installer申请一次安装，再检查实际proxy；安装拒绝/能力缺失记录真实domain/code，绝不伪造AI能力或成功状态。
+
+## 实际196结果
+
+Sending2.691s/Booting10.127s成功，三次只读CDC采集后USB断开，主机没有发出重启。用户手动REC后保存pstore，未捕获新的kernel panic；freeze前真实scanout在pendingcopy超过2秒后永久隔离，197改为等待真实延迟完成后恢复。实际LS有效不代表完整app：补查Data39个注册应用全部缺主可执行文件，197依用户要求改为完整内置原包，纠正仅isValid的判断。原生已安装语言/时区保持正确。

@@ -1,0 +1,142 @@
+diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -295,7 +295,7 @@
+     uint64_t *directPages=nullptr;
+     IOTimerEventSource *latchTimer=nullptr;
+     const OriginalLegacySwapRequest *latchRequest=nullptr;
+-    uint64_t latchStart=0,directClock=0;
++    uint64_t latchStart=0,latchBytes=0,directClock=0;
+     int shownSlot=-1,pendingSlot=-1;
+     uint32_t shownStride=0;
+     // Keep the first successful fence snapshot for this request across pending and busy polls.
+@@ -346,6 +346,19 @@
+         if(!pong_macos_dpu_submit(iova,stride))return false;
+         shownStride=stride;return true;
+     }
++    void beginDpuLatch(const OriginalLegacySwapRequest *request,int slot,uint64_t bytes) {
++        pendingSlot=slot;latchRequest=request;latchBytes=bytes;transferred=true;
++        latchStart=mach_absolute_time();latchTimer->setTimeoutUS(500);
++    }
++    bool submitCopiedFrame(const OriginalLegacySwapRequest *request,const PE_Video &video,uint64_t bytes) {
++        if(!directOn)return false;
++        if(!flip(uint32_t(video.v_baseAddr),uint32_t(video.v_rowBytes))) {
++            native_legacy_transfer_observed(kIOReturnNotReady,request,0);
++            return true;
++        }
++        beginDpuLatch(request,-1,bytes);
++        return true;
++    }
+     // The slot that holds this surface, mapping it into a free one (never the one on screen or the one waiting to latch) the first time.
+     int directSlot(OSObject *surface,IOMemoryDescriptor *memory) {
+         ++directClock;
+@@ -431,14 +444,13 @@
+         const uint32_t us=uint32_t(ns/1000);
+         if(us>native_legacy_direct[4])native_legacy_direct[4]=us;
+         native_legacy_direct[5]=native_legacy_direct[5]+us;
+-        shownSlot=pendingSlot;pendingSlot=-1;
++        shownSlot=pendingSlot;pendingSlot=-1;directBoot=shownSlot<0;
+         stat(10);note(5,shownSlot,latchRequest);
+         const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;
++        if(latchBytes)native_legacy_transfer_observed(kIOReturnSuccess,request,latchBytes);
++        latchBytes=0;
+         finishTransfer(request,true);
+     }
+-    void directToBoot() {
+-        if(!directBoot)directFailed=true;
+-    }
+     bool vsyncWanted() const {
+         const void *head=nullptr;memcpy(&head,reinterpret_cast<const unsigned char *>(this)+kLegacyVsyncClients,sizeof(head));return head;
+     }
+@@ -496,7 +508,8 @@
+     void stop(IOService *provider) override {
+         stopVsync();
+         transferred=false;for(auto &entry: validated)entry=nullptr;gpuRequest=nullptr;gpuRetired=false;
+-        directToBoot();latchRequest=nullptr;pendingSlot=-1;
++        if(latchRequest || !directBoot)directFailed=true;
++        latchRequest=nullptr;pendingSlot=-1;
+         if(fenceTimer){fenceTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(fenceTimer);OSSafeReleaseNULL(fenceTimer);}
+         if(latchTimer){latchTimer->cancelTimeout();if(IOWorkLoop *loop=getWorkLoop())loop->removeEventSource(latchTimer);OSSafeReleaseNULL(latchTimer);}
+         directOn=false;
+@@ -625,7 +638,6 @@
+         OSObject *surface=nullptr;
+         memcpy(&surface,reinterpret_cast<const unsigned char *>(request)+kRequestSurfaces,sizeof(surface));
+         if(!surface) {
+-            if(!directBoot){native_legacy_transfer_observed(kIOReturnUnsupported,request,0);return;}
+             // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
+             PE_Video blank={};
+             uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
+@@ -636,17 +648,17 @@
+                 native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
+             }
+             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+-            directToBoot();
+             if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
+                 bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {
+                 native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
+             }
+             __asm__ volatile("dsb sy" ::: "memory");
+             shadowValid=false;
+-            transferred=true;
+             native_legacy_frame_observed(1,0,0,0,0,0);
+             stat(8);note(8,-1,request);
+             {const uint32_t colors[4]={0xff000000U,0,0,0};const uint64_t counts[4]={(uint64_t)bw*bh,0,0,0};native_legacy_frame_colors_observed(colors,counts,0);}
++            if(submitCopiedFrame(request,blank,blankLength))return;
++            transferred=true;
+             native_legacy_transfer_observed(kIOReturnSuccess,request,blankLength);
+             finishTransfer(request);
+             return;
+@@ -699,16 +711,14 @@
+             const int slot=directSlot(surface,memory);
+             if(slot>=0 && sourceStride<=0xffff && flip(directSlots[slot].iova,uint32_t(sourceStride))) {
+                 native_legacy_swap_stage(1);
+-                directBoot=false;
+                 native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);
+                 stat(9);note(4,slot,request);noteFlipDelay(request);
+-                shadowValid=false;pendingSlot=slot;latchRequest=request;transferred=true;
+-                latchStart=mach_absolute_time();latchTimer->setTimeoutUS(500);
++                shadowValid=false;
++                beginDpuLatch(request,slot,0);
+                 return;
+             }
+             native_legacy_direct[7]=native_legacy_direct[7]+1;
+         }
+-        if(!directBoot){native_legacy_transfer_observed(kIOReturnUnsupported,request,0);return;}
+         stat(7);note(7,-1,request);
+         if(!gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
+             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
+@@ -740,7 +750,9 @@
+             }
+             __asm__ volatile("dsb sy" ::: "memory");
+             {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,length);}
+-            shadowValid=false;OSSafeReleaseNULL(source);transferred=true;countFormat(9);
++            shadowValid=false;OSSafeReleaseNULL(source);countFormat(9);
++            if(submitCopiedFrame(request,video,length))return;
++            transferred=true;
+             native_legacy_transfer_observed(kIOReturnSuccess,request,length);
+             finishTransfer(request);
+             return;
+@@ -781,7 +793,9 @@
+         }
+         __asm__ volatile("dsb sy" ::: "memory");
+         {uint64_t copyEnd;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyEnd));native_legacy_copy_timing_observed(copyEnd-copyStart,stored);}
+-        OSSafeReleaseNULL(source);transferred=true;countFormat(8);
++        OSSafeReleaseNULL(source);countFormat(8);
++        if(submitCopiedFrame(request,video,length))return;
++        transferred=true;
+         native_legacy_transfer_observed(kIOReturnSuccess,request,length);
+         finishTransfer(request);
+     }
+@@ -835,7 +849,11 @@
+     // frame is not held behind the cancelled one. The family only logs the result; the slot used to be a guard that panicked.
+     bool cancelSwapsAfterTimeout() override {
+         native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;
+-        if(latchRequest)directFailed=true;
++        if(latchRequest) {
++            directFailed=true;
++            latchRequest=nullptr;
++            latchTimer->cancelTimeout();
++        }
+         if(fenceTimer)fenceTimer->cancelTimeout();
+         fenceFor=nullptr;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;
+         for(auto &entry: validated)entry=nullptr;

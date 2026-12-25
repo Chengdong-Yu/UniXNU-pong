@@ -1,0 +1,20 @@
+diff --git a/board.toml b/board.toml
+--- a/board.toml
++++ b/board.toml
+@@ -76,8 +76,15 @@ root_policies = "{tree}/build/pong-source-storage/root-policies.bin"
+ [payload.adt]
+ chip_id = "6050"
+ unique_chip_id = "required"
+-owned_memory_size = "0x180000000"
++owned_memory_size = "0x280000000"
+ owned_memory_excluded_ranges = 64
++owned_memory_outside_ranges = 64
++owned_memory_outside_reserved = [
++  "0x80000000:0x8f4000", "0x80900000:0x4d00000", "0x85700000:0x2800000",
++  "0x88000000:0x391c000", "0x8ba00000:0x14a00000", "0xa6e00000:0x40000",
++  "0xa7605000:0x8000", "0xb8000000:0x2b00000", "0xe0600000:0x400000",
++  "0xe55f3000:0x10d000", "0xe8800000:0x8c00000", "0x100000000:0x740000000",
++]
+ loader_inputs = true
+ packed_data_ramdisk = true
+ persistent_data = true

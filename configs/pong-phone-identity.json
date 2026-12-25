@@ -1,0 +1,42 @@
+{
+  "product": "iPhone16,2",
+  "name": "iPhone 15 Pro Max",
+  "board": "D84AP",
+  "target": "D84",
+  "device_class": "d84ap",
+  "regulatory_model": "A3108",
+  "model_number": "A3108",
+  "region": "CH/A",
+  "artwork_subtype": 2796,
+  "artwork_scale": 3,
+  "physical_sim": true,
+  "baseband_family": "Mav23",
+  "baseband_chipset": "mav23",
+  "baseband_package": "Mav23-2.70.02.Release.bbfw",
+  "baseband_version": "2.70.02",
+  "compatible_fallback": "iPhone15,3",
+  "chrome_identifier": "com.apple.dt.devicekit.chrome.phone8",
+  "artwork_gamut": "P3",
+  "artwork_graphics_featureset_class": "APPLE9",
+  "artwork_graphics_featureset_fallbacks": "APPLE8:APPLE7:APPLE6:APPLE5:APPLE4:APPLE3:APPLE3v1:APPLE2:APPLE1:GLES2,0",
+  "native_product_catalog_id": "a67ab8192d314e67ef1b21f79aab0d9e45ee6dd1",
+  "native_baseband_protocol_class": 3,
+  "native_lockdown_certificate_profile": 1,
+  "native_protocol_profile_origin": "Original selected iPhone16,2/D84AP22G100 DeviceTree; software catalog/protocol selectors only, not certificates, physical identity or attestation",
+  "native_usb_chip_id": 33072,
+  "native_usb_board_id": 6,
+  "native_usb_security_domain": 1,
+  "native_usb_profile_origin": "Selected D84AP22G100 BuildManifest ApChipID/ApBoardID/ApSecurityDomain; native software compatibility selectors, physical board remains Pong SM8475",
+  "island_notch_location": 144,
+  "display_corner_radius": [
+    55,
+    1
+  ],
+  "native_visual_property_origin": "Original selected D84AP22G100 /product island-notch-location u32 and display-corner-radius rational; software artwork geometry, not physical panel cutout",
+  "render_workspace": {
+    "width": 1290,
+    "height": 2796,
+    "scale": 3,
+    "origin": "Selected D84/22G100 native430x932 reference workspace; GPU resamples to actual Pong1080x2412 panel; not physical panel or hardware identity"
+  }
+}

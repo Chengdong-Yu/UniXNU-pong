@@ -1,0 +1,279 @@
+diff --git a/osfmk/arm/arm_init.c b/osfmk/arm/arm_init.c
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -61,6 +61,7 @@
+ #include <arm64/proc_reg.h>
+ #include <arm/pmap.h>
+ #include <arm/caches_internal.h>
++#include <arm64/pong_boot_log.h>
+ #include <arm/cpu_internal.h>
+ #include <arm/cpu_data_internal.h>
+ #include <arm/cpuid_internal.h>
+@@ -349,6 +350,62 @@
+  *		Function:		Runs on the boot CPU, once, on entry from iBoot.
+  */
+ 
++#if defined(ARM64_BOARD_CONFIG_PONG) && !CONFIG_SPTM
++extern int vsnprintf(char *, size_t, const char *, va_list) __printflike(3, 0);
++
++static uintptr_t pong_log_base;
++static unsigned int pong_log_bytes = 52;
++static unsigned int pong_log_busy;
++static unsigned int pong_log_panicked;
++
++static void
++pong_boot_append(const char *prefix, const char *text, unsigned int limit)
++{
++	const uintptr_t base = __atomic_load_n(&pong_log_base, __ATOMIC_ACQUIRE);
++	if (!base || __atomic_exchange_n(&pong_log_busy, 1, __ATOMIC_ACQUIRE)) {
++		return;
++	}
++	const unsigned int begin = pong_log_bytes;
++	volatile char *payload = (volatile char *)(base + 12);
++	while (*prefix && pong_log_bytes + 1 < limit) {
++		payload[pong_log_bytes++] = *prefix++;
++	}
++	while (*text && pong_log_bytes + 1 < limit) {
++		payload[pong_log_bytes++] = *text++;
++	}
++	if (pong_log_bytes != begin) {
++		payload[pong_log_bytes++] = '\n';
++		CleanPoC_DcacheRegion(base + 12 + begin, pong_log_bytes - begin);
++		volatile uint32_t *header = (volatile uint32_t *)base;
++		header[1] = pong_log_bytes;
++		header[2] = pong_log_bytes;
++		CleanPoC_DcacheRegion(base, 12);
++	}
++	__atomic_store_n(&pong_log_busy, 0, __ATOMIC_RELEASE);
++}
++
++void
++pong_boot_checkpoint(const char *message)
++{
++	pong_boot_append("PONG stage: ", message, 3520);
++}
++
++void
++pong_boot_panic(const char *format, va_list *args)
++{
++	if (!__atomic_load_n(&pong_log_base, __ATOMIC_ACQUIRE) ||
++	    __atomic_exchange_n(&pong_log_panicked, 1, __ATOMIC_ACQUIRE)) {
++		return;
++	}
++	char message[512];
++	va_list copy;
++	va_copy(copy, *args);
++	vsnprintf(message, sizeof(message), format, copy);
++	va_end(copy);
++	pong_boot_append("PONG panic: ", message, 4096 - 12);
++}
++#endif
++
+ __startup_func
+ void
+ arm_init(
+@@ -624,6 +681,12 @@
+ 	if (pong_record_active) {
+ 		pong_boot_record = (volatile uint64_t *)ml_io_map_wcomb(0x85400000, PAGE_SIZE);
+ 		pong_arm_init_record(pong_boot_record, 20);
++#if !CONFIG_SPTM
++		if (pong_boot_record) {
++			__atomic_store_n(&pong_log_base, (uintptr_t)pong_boot_record, __ATOMIC_RELEASE);
++			pong_boot_checkpoint("arm_vm_init returned");
++		}
++#endif
+ 	}
+ #else
+ 	arm_vm_init(xmaxmem, args);
+@@ -691,10 +754,12 @@
+ 	if (pong_record_active) {
+ 		pong_arm_init_record(pong_boot_record, 21);
+ 	}
++	pong_boot_checkpoint("native printf enter");
+ 	unsigned verbose = 0;
+ 	if (PE_parse_boot_argn("-v", &verbose, sizeof(verbose))) {
+ 		printf("Darwin XNU: VM initialized and native console attached\n");
+ 	}
++	pong_boot_checkpoint("native printf returned");
+ #endif
+ 
+ #if __arm64__
+@@ -705,9 +770,11 @@
+ 
+ 	cpu_machine_idle_init(TRUE);
+ 
++	pong_boot_checkpoint("PE_init_platform(TRUE) enter");
+ 	PE_init_platform(TRUE, &BootCpuData);
+ 
+ 	/* Initialize the debug infrastructure system-wide and on the local core. */
++	pong_boot_checkpoint("pe_arm_debug_init_early enter");
+ 	pe_arm_debug_init_early(&BootCpuData);
+ 
+ #if __arm64__
+@@ -724,6 +791,7 @@
+ 
+ #endif
+ 
++	pong_boot_checkpoint("cpu_timebase_init enter");
+ 	cpu_timebase_init(TRUE);
+ 
+ #if KPERF
+@@ -731,6 +799,7 @@
+ 	kptimer_curcpu_up();
+ #endif /* KPERF */
+ 
++	pong_boot_checkpoint("PE_init_cpu enter");
+ 	PE_init_cpu();
+ #if __arm64__
+ 	apt_msg_init();
+@@ -755,6 +824,7 @@
+ 	 * against string vulnerabilities
+ 	 */
+ 	__stack_chk_guard &= ~(0xFFULL << 8);
++	pong_boot_checkpoint("machine_startup enter");
+ 	machine_startup(args);
+ }
+ 
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -1,4 +1,5 @@
+ #include <kern/boot_progress.h>
++#include <arm64/pong_boot_log.h>
+ /*
+  * Copyright (c) 2000-2020 Apple Inc. All rights reserved.
+  *
+@@ -223,6 +224,7 @@
+ static inline void
+ kernel_bootstrap_log(const char *message)
+ {
++	pong_boot_checkpoint(message);
+ 	boot_progress_stage(message);
+ 	if ((startup_debug & STARTUP_DEBUG_VERBOSE) &&
+ 	    startup_phase >= STARTUP_SUB_KPRINTF) {
+@@ -234,6 +236,7 @@
+ static inline void
+ kernel_bootstrap_thread_log(const char *message)
+ {
++	pong_boot_checkpoint(message);
+ 	boot_progress_stage(message);
+ 	if ((startup_debug & STARTUP_DEBUG_VERBOSE) &&
+ 	    startup_phase >= STARTUP_SUB_KPRINTF) {
+@@ -529,6 +532,7 @@
+ 
+ 	code_signing_config_t cs_config;
+ 
++	pong_boot_checkpoint("kernel_bootstrap enter");
+ 	printf("%s\n", version); /* log kernel version */
+ 
+ #if HAS_UPSI_FAILURE_INJECTION
+@@ -923,7 +927,9 @@
+ 	 *	Start the user bootstrap.
+ 	 */
+ #ifdef  MACH_BSD
++	pong_boot_checkpoint("bsd_init enter");
+ 	bsd_init();
++	pong_boot_checkpoint("bsd_init returned");
+ #endif
+ 
+ 
+diff --git a/osfmk/kern/debug.c b/osfmk/kern/debug.c
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -121,6 +121,7 @@
+ #include <os/log_private.h>
+ 
+ #include <kern/ext_paniclog.h>
++#include <arm64/pong_boot_log.h>
+ 
+ #if defined(__arm64__)
+ #include <pexpert/pexpert.h> /* For gPanicBase */
+@@ -1258,6 +1259,9 @@
+ #endif
+ 
+ 	/* For very early panics before XNU serial initialization. */
++	if (panic_format_str && panic_args) {
++		pong_boot_panic(panic_format_str, panic_args);
++	}
+ 	if (PE_kputc == NULL) {
+ 		char buf[EARLY_PANIC_BUFLEN];
+ 		vsnprintf(buf, EARLY_PANIC_BUFLEN, panic_format_str, *panic_args);
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -569,6 +569,8 @@ native_mobile_graphics_load_probe(void)
+ }
+ #endif
+ 
++extern void pong_boot_checkpoint(const char *) __attribute__((weak_import));
++
+ void
+ bsd_init(void)
+ {
+@@ -594,5 +596,11 @@ bsd_init(void)
+ #endif
+ 
++	if (&pong_boot_checkpoint) {
++		pong_boot_checkpoint("bsd: throttle_init");
++	}
+ 	throttle_init();
+ 
++	if (&pong_boot_checkpoint) {
++		pong_boot_checkpoint("bsd: copyright");
++	}
+ 	printf(copyright);
+@@ -1319,8 +1321,21 @@
+ 		}
+ 	}
+ 
++	if (&pong_boot_checkpoint) {
++		pong_boot_checkpoint("IOKitBSDInit enter");
++	}
+ 	kern_return_t result = IOKitBSDInit();
++	if (&pong_boot_checkpoint) {
++		pong_boot_checkpoint(result == KERN_SUCCESS ? "IOKitBSDInit ready" : "IOKitBSDInit failed");
++	}
+ #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
++	extern void pong_mac_usb_start(void) __attribute__((weak_import));
++	if (result == KERN_SUCCESS && &pong_mac_usb_start) {
++		if (&pong_boot_checkpoint) {
++			pong_boot_checkpoint("CDC worker start");
++		}
++		pong_mac_usb_start();
++	}
+ 	/* Run the SoftwareAES provider independently of display initialization. */
+ 	extern void pong_macos_software_aes_start(void) __attribute__((weak_import));
+ 	if (result == KERN_SUCCESS && &pong_macos_software_aes_start)
+@@ -1334,9 +1349,6 @@
+ 	extern void pong_macos_adreno_start(void) __attribute__((weak_import));
+ 	if (result == KERN_SUCCESS && &pong_macos_adreno_start)
+ 		pong_macos_adreno_start();
+-	extern void pong_mac_usb_start(void) __attribute__((weak_import));
+-	if (result == KERN_SUCCESS && &pong_mac_usb_start)
+-		pong_mac_usb_start();
+ #endif
+ #if (DEVELOPMENT || DEBUG) && defined(XNU_NATIVE_LEGACY_DISPLAY) && XNU_NATIVE_LEGACY_DISPLAY
+ 	/* The original IOSurface personality requires the genuine IOBSD resource.
+diff --git a/osfmk/arm64/pong_boot_log.h b/osfmk/arm64/pong_boot_log.h
+new file mode 100644
+--- /dev/null
++++ b/osfmk/arm64/pong_boot_log.h
+@@ -0,0 +1,18 @@
++#ifndef _ARM64_PONG_BOOT_LOG_H_
++#define _ARM64_PONG_BOOT_LOG_H_
++
++#include <stdarg.h>
++#if defined(__arm64__)
++#include <pexpert/arm64/board_config.h>
++#endif
++
++#if defined(ARM64_BOARD_CONFIG_PONG) && !CONFIG_SPTM
++void pong_boot_checkpoint(const char *);
++void pong_boot_panic(const char *, va_list *);
++#else
++static inline void pong_boot_checkpoint(const char *message __attribute__((unused))) {}
++static inline void pong_boot_panic(const char *format __attribute__((unused)),
++    va_list *args __attribute__((unused))) {}
++#endif
++
++#endif

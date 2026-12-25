@@ -1,0 +1,29 @@
+--- a/bsd/kern/kern_shutdown.c
++++ b/bsd/kern/kern_shutdown.c
+@@ -68,6 +68,7 @@
+ #include <libkern/OSAtomic.h>
+ #include <IOKit/IOPlatformExpert.h>
+ #include <IOKit/IOMessage.h>
++#include <pexpert/pexpert.h>
+ 
+ #include <sys/kdebug.h>
+ 
+@@ -178,6 +179,18 @@
+ {
+ 	int hostboot_option = 0;
+ 	uint64_t startTime;
++
++#if defined(ARM64_BOARD_CONFIG_PONG)
++    /* Explicit native recovery uses the board's existing quick reset path,
++     * retaining sync. Native393 shutdown otherwise stops at root unmount
++     * before PE_halt_restart. This is never an automatic USB-failure reset;
++     * original panic and halt requests retain their separate handling. */
++    unsigned recovery = 0;
++    if (!(howto & (RB_HALT | RB_PANIC | RB_QUICK)) &&
++        PE_parse_boot_argn("pong_restart_rec", &recovery, sizeof recovery) && recovery == 1) {
++        howto |= RB_QUICK;
++    }
++#endif
+ 
+ 	if ((howto & (RB_PANIC | RB_QUICK)) == (RB_PANIC | RB_QUICK)) {
+ 		panic_kernel(howto, message);

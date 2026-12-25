@@ -1,0 +1,20 @@
+# Pong board source; Apple references come from the selected UniXNU OS profile.
+
+[[source]]
+name = "sm8475"
+kind = "soc"
+git = "https://github.com/Chengdong-Yu/UniXNU-pong.git"
+path = "migration/format2/soc-seed"
+commit = "f62243e56a30472deed9112631b2480ab461df3e"
+
+[[source]]
+name = "UniXNU-sheng"
+kind = "refer"
+git = "https://github.com/UniXNU/UniXNU-sheng.git"
+commit = "c8f92b208068eeaa4cd2b0f592671f04ee70076e"
+
+[[source]]
+name = "SoftwareAES"
+kind = "driver"
+git = "https://github.com/UniXNU/SoftwareAES.git"
+commit = "da07dd5c7d62bbe960f5bd4fe7789574d3a49d8c"

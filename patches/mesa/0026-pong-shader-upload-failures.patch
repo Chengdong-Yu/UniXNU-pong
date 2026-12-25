@@ -1,0 +1,128 @@
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -2901,23 +2901,27 @@
+    return VK_SUCCESS;
+ }
+ 
+-static uint64_t
++static VkResult
+ tu_upload_variant(struct tu_cs *cs,
+-                  const struct ir3_shader_variant *variant)
+-{
+-   struct tu_cs_memory memory;
++                  const struct ir3_shader_variant *variant, uint64_t *iova)
++{
++   *iova = 0;
++   struct tu_cs_memory memory = {};
+ 
+    if (!variant)
+-      return 0;
++      return VK_SUCCESS;
+ 
+    /* this expects to get enough alignment because shaders are allocated first
+     * and total size is always aligned correctly
+     * note: an assert in tu6_emit_xs_config validates the alignment
+     */
+-   tu_cs_alloc(cs, variant->info.size / 4, 1, &memory);
++   VkResult result = tu_cs_alloc(cs, variant->info.size / 4, 1, &memory);
++   if (result != VK_SUCCESS)
++      return result;
+ 
+    memcpy(memory.map, variant->bin, variant->info.size);
+-   return memory.iova;
++   *iova = memory.iova;
++   return VK_SUCCESS;
+ }
+ 
+ static VkResult
+@@ -2996,22 +3000,29 @@
+    TU_RMV(cmd_buffer_suballoc_bo_create, dev, &shader->bo);
+    tu_cs_init_suballoc(&shader->cs, dev, &shader->bo);
+ 
+-   uint64_t iova = tu_upload_variant(&shader->cs, v);
+-   uint64_t binning_iova = tu_upload_variant(&shader->cs, binning);
+-   uint64_t safe_const_iova = tu_upload_variant(&shader->cs, safe_const);
+-   uint64_t safe_const_binning_iova = tu_upload_variant(&shader->cs, safe_const_binning);
+-
+-   struct tu_cs sub_cs;
+-   tu_cs_begin_sub_stream(&shader->cs, xs_size +
++   struct tu_cs sub_cs = {};
++   uint64_t iova=0,binning_iova=0,safe_const_iova=0,safe_const_binning_iova=0;
++   result = tu_upload_variant(&shader->cs, v, &iova);
++   if (result != VK_SUCCESS) goto upload_failed;
++   result = tu_upload_variant(&shader->cs, binning, &binning_iova);
++   if (result != VK_SUCCESS) goto upload_failed;
++   result = tu_upload_variant(&shader->cs, safe_const, &safe_const_iova);
++   if (result != VK_SUCCESS) goto upload_failed;
++   result = tu_upload_variant(&shader->cs, safe_const_binning, &safe_const_binning_iova);
++   if (result != VK_SUCCESS) goto upload_failed;
++
++   result = tu_cs_begin_sub_stream(&shader->cs, xs_size +
+                           tu_xs_get_additional_cs_size_dwords(v), &sub_cs);
++   if (result != VK_SUCCESS) goto upload_failed;
+    TU_CALLX(dev, tu6_emit_variant)(
+       &sub_cs, shader->variant->type, shader->variant, &pvtmem_config,
+       shader->view_mask, iova);
+    shader->state = tu_cs_end_draw_state(&shader->cs, &sub_cs);
+ 
+    if (safe_const) {
+-      tu_cs_begin_sub_stream(&shader->cs, xs_size +
++      result = tu_cs_begin_sub_stream(&shader->cs, xs_size +
+                              tu_xs_get_additional_cs_size_dwords(safe_const), &sub_cs);
++      if (result != VK_SUCCESS) goto upload_failed;
+       TU_CALLX(dev, tu6_emit_variant)(
+          &sub_cs, v->type, safe_const, &pvtmem_config, shader->view_mask,
+          safe_const_iova);
+@@ -3019,8 +3030,9 @@
+    }
+ 
+    if (binning) {
+-      tu_cs_begin_sub_stream(&shader->cs, xs_size + vpc_size +
++      result = tu_cs_begin_sub_stream(&shader->cs, xs_size + vpc_size +
+                              tu_xs_get_additional_cs_size_dwords(binning), &sub_cs);
++      if (result != VK_SUCCESS) goto upload_failed;
+       TU_CALLX(dev, tu6_emit_variant)(
+          &sub_cs, v->type, binning, &pvtmem_config, shader->view_mask,
+          binning_iova);
+@@ -3030,8 +3042,9 @@
+    }
+ 
+    if (safe_const_binning) {
+-      tu_cs_begin_sub_stream(&shader->cs, xs_size + vpc_size +
++      result = tu_cs_begin_sub_stream(&shader->cs, xs_size + vpc_size +
+          tu_xs_get_additional_cs_size_dwords(safe_const_binning), &sub_cs);
++      if (result != VK_SUCCESS) goto upload_failed;
+       TU_CALLX(dev, tu6_emit_variant)(
+          &sub_cs, v->type, safe_const_binning, &pvtmem_config, shader->view_mask,
+          safe_const_binning_iova);
+@@ -3046,12 +3059,14 @@
+     * binning.
+     */
+    if (v->type == MESA_SHADER_GEOMETRY) {
+-      tu_cs_begin_sub_stream(&shader->cs, vpc_size, &sub_cs);
++      result = tu_cs_begin_sub_stream(&shader->cs, vpc_size, &sub_cs);
++      if (result != VK_SUCCESS) goto upload_failed;
+       TU_CALLX(dev, tu6_emit_vpc)(&sub_cs, NULL, NULL, NULL, v, NULL);
+       shader->binning_state = tu_cs_end_draw_state(&shader->cs, &sub_cs);
+ 
+       if (safe_const) {
+-         tu_cs_begin_sub_stream(&shader->cs, vpc_size, &sub_cs);
++         result = tu_cs_begin_sub_stream(&shader->cs, vpc_size, &sub_cs);
++         if (result != VK_SUCCESS) goto upload_failed;
+          TU_CALLX(dev, tu6_emit_vpc)(&sub_cs, NULL, NULL, NULL, safe_const, NULL);
+          shader->safe_const_binning_state =
+             tu_cs_end_draw_state(&shader->cs, &sub_cs);
+@@ -3059,6 +3074,13 @@
+    }
+ 
+    return VK_SUCCESS;
++upload_failed:
++   tu_cs_finish(&shader->cs);
++   memset(&shader->cs, 0, sizeof shader->cs);
++   pthread_mutex_lock(&dev->pipeline_mutex);
++   tu_suballoc_bo_free(&dev->pipeline_suballoc, &shader->bo);
++   pthread_mutex_unlock(&dev->pipeline_mutex);
++   return result;
+ }
+ 
+ static bool

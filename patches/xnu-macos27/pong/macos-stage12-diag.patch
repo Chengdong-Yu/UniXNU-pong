@@ -1,0 +1,197 @@
+--- a/osfmk/arm64/pong_boot_log.h
++++ b/osfmk/arm64/pong_boot_log.h
+@@ -10,6 +10,7 @@
+ #if defined(ARM64_BOARD_CONFIG_PONG) && !CONFIG_SPTM
+ void pong_boot_checkpoint(const char *);
+ void pong_boot_panic(const char *, va_list *);
++void pong_early_panic_record(const char *, va_list *);
+ bool pong_boot_panic_recorded(void);
+ void pong_panic_recover(void);
+ bool pong_serial_reboot_ready(void);
+@@ -19,6 +20,8 @@
+ static inline void pong_boot_checkpoint(const char *message __attribute__((unused))) {}
+ static inline void pong_boot_panic(const char *format __attribute__((unused)),
+     va_list *args __attribute__((unused))) {}
++static inline void pong_early_panic_record(const char *format __attribute__((unused)),
++    va_list *args __attribute__((unused))) {}
+ static inline bool pong_boot_panic_recorded(void) { return false; }
+ static inline void pong_panic_recover(void) {}
+ #endif
+--- a/osfmk/arm/arm_init.c
++++ b/osfmk/arm/arm_init.c
+@@ -359,6 +359,8 @@
+     __attribute__((weak_import));
+ 
+ static uintptr_t pong_log_base;
++static volatile uint64_t *pong_early_record_ptr;
++static unsigned int pong_early_panicked;
+ static uintptr_t pong_console_base;
+ static unsigned int pong_log_bytes = 52;
+ static unsigned int pong_log_busy;
+@@ -492,6 +494,41 @@
+ pong_boot_checkpoint(const char *message)
+ {
+ 	pong_boot_append("PONG stage: ", message, 3520);
++}
++
++void
++pong_early_panic_record(const char *format, va_list *args)
++{
++	volatile uint64_t *rec = __atomic_load_n(&pong_early_record_ptr, __ATOMIC_ACQUIRE);
++	if (!rec || !format || !args || __atomic_exchange_n(&pong_early_panicked, 1, __ATOMIC_ACQUIRE)) {
++		return;
++	}
++	if (((volatile const uint32_t *)rec)[3] != 0x474e4f50u) {
++		return;
++	}
++	static char msg[512];
++	va_list copy;
++	va_copy(copy, *args);
++	vsnprintf(msg, sizeof(msg), format, copy);
++	va_end(copy);
++	volatile char *payload = (volatile char *)((uintptr_t)rec + 12);
++	unsigned int pos = 52;
++	const unsigned int limit = 4096 - 12 - 1;
++	const char *pfx = "EARLY: ";
++	while (*pfx && pos < limit) {
++		payload[pos++] = *pfx++;
++	}
++	for (unsigned int i = 0; msg[i] && pos < limit; ++i) {
++		payload[pos++] = msg[i];
++	}
++	payload[pos++] = '\n';
++	volatile uint32_t *hdr = (volatile uint32_t *)rec;
++	hdr[1] = pos;
++	hdr[2] = pos;
++	for (uintptr_t a = (uintptr_t)rec; a < (uintptr_t)rec + 12 + pos; a += 64) {
++		__asm__ volatile("dc cvac, %0" :: "r" (a) : "memory");
++	}
++	__asm__ volatile("dsb sy" ::: "memory");
+ }
+ 
+ void
+@@ -834,6 +871,7 @@
+ 	PE_init_platform(FALSE, args); /* Get platform expert set up */
+ #if defined(ARM64_BOARD_CONFIG_PONG)
+ 	pong_arm_init_record(pong_boot_record, 12);
++	__atomic_store_n(&pong_early_record_ptr, pong_boot_record, __ATOMIC_RELEASE);
+ #endif
+ 
+ 	boot_progress_init();
+@@ -841,6 +879,7 @@
+ #if __arm64__
+ 	configure_timer_apple_regs();
+ 	wfe_timeout_configure();
++	pong_arm_init_record(pong_boot_record, 120);
+ 	wfe_timeout_init();
+ 
+ 	configure_misc_apple_boot_args();
+@@ -875,6 +914,7 @@
+ 		xnu_upsi_injection_action = *upsi_info;
+ 	}
+ 
++	pong_arm_init_record(pong_boot_record, 121);
+ 	check_for_failure_injection(XNU_STAGE_ARM_INIT);
+ 
+ 	chosen = NULL; // Force a re-lookup later on since VM addresses are not final at this point
+@@ -929,10 +969,12 @@
+ 	}
+ #endif
+ 
++	pong_arm_init_record(pong_boot_record, 122);
+ 	ml_parse_cpu_topology();
+ 
+ 
+ 	boot_cpu_id = ml_get_boot_cpu_number();
++	pong_arm_init_record(pong_boot_record, 123);
+ 	assert(boot_cpu_id >= 0 && boot_cpu_id <= ml_get_max_cpu_number());
+ 
+ 	BootCpuData.cpu_number = (unsigned short)boot_cpu_id;
+@@ -947,6 +989,7 @@
+ 	    + ((uintptr_t)&BootCpuData
+ 	    - (uintptr_t)(args->virtBase)));
+ 
++	pong_arm_init_record(pong_boot_record, 124);
+ 	thread = thread_bootstrap();
+ 	thread->machine.CpuDatap = &BootCpuData;
+ 	thread->machine.pcpu_data_base_and_cpu_number =
+@@ -962,18 +1005,23 @@
+ 	thread->machine.preemption_count = 0;
+ 	cpu_bootstrap();
+ 
++	pong_arm_init_record(pong_boot_record, 125);
+ 	rtclock_early_init();
+ 
+ 	kernel_debug_string_early("kernel_startup_bootstrap");
++	pong_arm_init_record(pong_boot_record, 126);
+ 	kernel_startup_bootstrap();
+ 
+ 	/*
+ 	 * Initialize the timer callout world
+ 	 */
++	pong_arm_init_record(pong_boot_record, 127);
+ 	timer_call_init();
+ 
++	pong_arm_init_record(pong_boot_record, 128);
+ 	cpu_init();
+ 
++	pong_arm_init_record(pong_boot_record, 129);
+ 	processor_bootstrap();
+ 
+ 	if (PE_parse_boot_argn("maxmem", &maxmem, sizeof(maxmem))) {
+@@ -1006,6 +1054,7 @@
+ 	set_bp_ret(); // Apply branch predictor retention settings to boot CPU
+ #endif
+ 
++	pong_arm_init_record(pong_boot_record, 130);
+ 	PE_parse_boot_argn("immediate_NMI", &force_immediate_debug_halt, sizeof(force_immediate_debug_halt));
+ 
+ #if __ARM_PAN_AVAILABLE__
+@@ -1028,6 +1077,7 @@
+ 		panic("%s: Unable to find 'chosen' DT node", __FUNCTION__);
+ 	}
+ 
++	pong_arm_init_record(pong_boot_record, 131);
+ 	if (SecureDTGetProperty(chosen, "dram-base", (void const **)&dram_base, &dt_entry_size) != kSuccess) {
+ 		panic("%s: Unable to find 'dram-base' entry in the 'chosen' DT node", __FUNCTION__);
+ 	}
+@@ -1047,6 +1097,7 @@
+ 	boot_progress_stage("arm_vm_init enter");
+ #if defined(ARM64_BOARD_CONFIG_PONG)
+ 	bool pong_record_active = pong_boot_record != NULL;
++	__atomic_store_n(&pong_early_record_ptr, NULL, __ATOMIC_RELEASE);
+ 	arm_vm_init(xmaxmem, args, pong_boot_record);
+ 	/* arm_vm_init replaced the bootstrap TTBR1. Use an ordinary, bounded
+ 	 * I/O mapping for the same firmware-reserved persistent_ram page. */
+--- a/osfmk/arm64/locore.s
++++ b/osfmk/arm64/locore.s
+@@ -627,8 +627,6 @@
+ 
+ #if defined(ARM64_BOARD_CONFIG_PONG) && !CONFIG_SPTM
+ .macro PONG_RECORD_EARLY_SYNC_EXCEPTION
+-	mrs		x0, TPIDR_EL1
+-	cbnz		x0, Lpong_early_sync_done_\@
+ 	stp		x2, x3, [sp, #-16]!
+ 	mrs		x3, PAR_EL1
+ 	MOV64		x0, VM_KERNEL_LINK_ADDRESS
+@@ -649,7 +647,7 @@
+ 	b.ne		Lpong_early_sync_restore_\@
+ 	ldr		x1, [x0, #24]
+ 	sub		x1, x1, #6
+-	cmp		x1, #13
++	cmp		x1, #194
+ 	b.hi		Lpong_early_sync_restore_\@
+ 	ldr		x1, [x0, #40]
+ 	cbnz		x1, Lpong_early_sync_restore_\@
+--- a/osfmk/kern/debug.c
++++ b/osfmk/kern/debug.c
+@@ -1267,6 +1267,9 @@
+ 		pong_boot_panic(panic_format_str, panic_args);
+ 	}
+ 	if (PE_kputc == NULL) {
++		if (panic_format_str && panic_args) {
++			pong_early_panic_record(panic_format_str, panic_args);
++		}
+ 		pong_panic_recover();
+ 		char buf[EARLY_PANIC_BUFLEN];
+ 		vsnprintf(buf, EARLY_PANIC_BUFLEN, panic_format_str, *panic_args);

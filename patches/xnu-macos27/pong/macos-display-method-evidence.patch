@@ -1,0 +1,40 @@
+diff --git a/iokit/Kernel/IOUserClient.cpp b/iokit/Kernel/IOUserClient.cpp
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -5179,5 +5179,10 @@ is_io_connect_method_var_output
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_PONG) && XNU_TARGET_OS_OSX
++extern "C" void pong_macos_display_user_method(IOUserClient *, const IOExternalMethodArguments *, bool, uint32_t, IOReturn)
++    __attribute__((weak_import));
++#endif
++
+ /* Routine io_user_client_method */
+ kern_return_t
+ is_io_connect_method
+@@ -5257,6 +5262,12 @@ is_io_connect_method
+ 	if (kIOReturnSuccess == ret) {
+ 		ret = client->callExternalMethod( selector, &args );
+ 	}
++#if defined(ARM64_BOARD_CONFIG_PONG) && XNU_TARGET_OS_OSX
++	if (&pong_macos_display_user_method) {
++		pong_macos_display_user_method(client, &args, false,
++		    ool_input ? static_cast<uint32_t>(MIN(ool_input_size, UINT_MAX)) : inband_inputCnt, ret);
++	}
++#endif
+ 
+ 	*scalar_outputCnt = args.scalarOutputCount;
+ 	*inband_outputCnt = args.structureOutputSize;
+@@ -5367,6 +5378,12 @@ is_io_connect_async_method
+ 	if (kIOReturnSuccess == ret) {
+ 		ret = client->callExternalMethod( selector, &args );
+ 	}
++#if defined(ARM64_BOARD_CONFIG_PONG) && XNU_TARGET_OS_OSX
++	if (&pong_macos_display_user_method) {
++		pong_macos_display_user_method(client, &args, true,
++		    ool_input ? static_cast<uint32_t>(MIN(ool_input_size, UINT_MAX)) : inband_inputCnt, ret);
++	}
++#endif
+ 
+ 	*scalar_outputCnt = args.scalarOutputCount;
+ 	*inband_outputCnt = args.structureOutputSize;

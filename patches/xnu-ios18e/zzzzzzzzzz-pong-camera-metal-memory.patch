@@ -1,0 +1,47 @@
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -8839,6 +8839,44 @@
+ 	proc_rele(p);
+ 	return error;
+ }
++
++#include <pexpert/arm64/board_config.h>
++#if defined(PONG)
++/* The stock camera service's 27MiB budget predates a source Metal runtime.
++ * Apply the bounded native allowance at its real GPU open, before allocation.
++ * No change to global jetsam priority, fatal attributes or pressure handling. */
++#include <sys/vnode.h>
++int
++pong_gpu_memory_admit_current(void)
++{
++	proc_t p = current_proc();
++	char name[32] = {0}, path[1024] = {0};
++	proc_selfname(name, sizeof(name));
++	if (strcmp(name, "cameracaptured")) return 0;
++	vnode_t executable = proc_getexecutablevnode(p);
++	if (!executable) return ESRCH;
++	int length = sizeof(path);
++	int error = vn_getpath(executable, path, &length);
++	vnode_put(executable);
++	if (error) return error;
++	if (strcmp(path, "/usr/sbin/cameracaptured") &&
++	    strcmp(path, "/usr/libexec/cameracaptured") &&
++	    strcmp(path, "/private/preboot/System/usr/sbin/cameracaptured") &&
++	    strcmp(path, "/private/preboot/System/usr/libexec/cameracaptured")) return EPERM;
++	memorystatus_memlimit_properties_t entry;
++	proc_list_lock();
++	memorystatus_get_memlimit_properties_internal(p, &entry);
++	proc_list_unlock();
++	const int old_active = entry.memlimit_active, old_inactive = entry.memlimit_inactive;
++	if (entry.memlimit_active > 0 && entry.memlimit_active < 192) entry.memlimit_active = 192;
++	if (entry.memlimit_inactive > 0 && entry.memlimit_inactive < 192) entry.memlimit_inactive = 192;
++	if (entry.memlimit_active == old_active && entry.memlimit_inactive == old_inactive) return 0;
++	error = memorystatus_set_memlimit_properties(proc_pid(p), &entry);
++	printf("[gpu memory] native cameracaptured[%d] allowance=%d/%dMiB previous=%d/%d result=%d\n",
++	    proc_pid(p), entry.memlimit_active, entry.memlimit_inactive, old_active, old_inactive, error);
++	return error;
++}
++#endif
+ 
+ /*
+  * Returns the jetsam priority (effective or requested) of the process

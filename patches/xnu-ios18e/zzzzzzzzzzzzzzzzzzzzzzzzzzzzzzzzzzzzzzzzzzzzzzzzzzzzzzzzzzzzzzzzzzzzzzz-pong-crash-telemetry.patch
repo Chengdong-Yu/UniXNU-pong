@@ -1,0 +1,108 @@
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -142,6 +142,10 @@
+ 
+ #if defined(PONG)
+ extern void pong_ramoops_diagnostic_write(const char *, int);
++#if defined(__arm64__)
++#include <mach/arm/thread_status.h>
++extern struct arm_saved_state *find_user_regs(thread_t);
++#endif
+ 
+ /* A write-only, small diagnostic endpoint for the Settings adapter. No
+  * process can read kernel memory or choose a physical address through it.
+@@ -1936,6 +1940,93 @@
+ 		    reason ? reason->osr_code : 0ULL, description ? description : "none");
+ 		if (length > 0) pong_ramoops_diagnostic_write(line,
+ 		    length < (int)sizeof(line) ? length : (int)sizeof(line)-1);
++	}
++	{
++		static volatile uint32_t pong_exit_diag_count = 0;
++		const int sig = WTERMSIG(rv);
++		const int st = WEXITSTATUS(rv);
++		os_reason_t reason = p->p_exit_reason;
++		const char *comm = proc_best_name(p);
++		const bool watched = (strcmp(comm, "SpringBoard") == 0 ||
++		    strcmp(comm, "backboardd") == 0 ||
++		    strcmp(comm, "Setup") == 0 ||
++		    strcmp(comm, "usermanagerd") == 0 ||
++		    strcmp(comm, "containermanagerd") == 0 ||
++		    strcmp(comm, "lockdownd") == 0 ||
++		    strcmp(comm, "mobileactivationd") == 0 ||
++		    strcmp(comm, "mobileactivation") == 0 ||
++		    strcmp(comm, "usbdrived") == 0 ||
++		    strcmp(comm, "remoted") == 0 ||
++		    strcmp(comm, "keybagd") == 0 ||
++		    strcmp(comm, "watchdogd") == 0);
++		const bool cs_kill = ((proc_getcsflags(p) & CS_KILLED) != 0);
++		const bool reason_fault = (reason != NULL &&
++		    !(reason->osr_namespace == OS_REASON_JETSAM && reason->osr_code == 9));
++		const bool sig_fault = (sig != 0 && sig != SIGTERM && sig != SIGKILL);
++		if (sig_fault || cs_kill || reason_fault || (watched && (sig != 0 || st != 0))) {
++			uint32_t idx = __atomic_fetch_add(&pong_exit_diag_count, 1, __ATOMIC_RELAXED);
++			if (idx < 96) {
++				uint64_t pc = 0, lr = 0, fp = 0, sp = 0, far = 0, x0 = 0, x16 = 0;
++				uint32_t esr = 0;
++				uint64_t main_base = 0, dyld_base = 0, sc_slide = 0;
++				uintptr_t bt[6] = {0, 0, 0, 0, 0, 0};
++				if (p == current_proc() && self != NULL) {
++#if defined(__arm64__)
++					const arm_saved_state_t *regs = find_user_regs(self);
++					if (regs != NULL) {
++						pc = (uint64_t)get_saved_state_pc(regs);
++						lr = (uint64_t)get_saved_state_lr(regs);
++						fp = (uint64_t)get_saved_state_fp(regs);
++						sp = (uint64_t)get_saved_state_sp(regs);
++						esr = (uint32_t)get_saved_state_esr(regs);
++						far = (uint64_t)get_saved_state_far(regs);
++						x0 = (uint64_t)get_saved_state_reg(regs, 0);
++						x16 = (uint64_t)get_saved_state_reg(regs, 16);
++					}
++#endif
++					if (task != NULL && task_get_64bit_addr(task)) {
++						mach_vm_address_t aii_addr = task_get_all_image_info_addr(task);
++						struct user64_dyld_all_image_infos aii = {};
++						if (aii_addr != 0 && copyin((user_addr_t)aii_addr, &aii, sizeof(aii)) == 0) {
++							dyld_base = aii.dyldImageLoadAddress;
++							sc_slide = aii.sharedCacheSlide;
++							if (aii.uuidArray != 0 && aii.uuidArrayCount > 0) {
++								struct user64_dyld_uuid_info u0 = {};
++								if (copyin((user_addr_t)aii.uuidArray, &u0, sizeof(u0)) == 0) {
++									main_base = u0.imageLoadAddress;
++								}
++							}
++						}
++					}
++					struct backtrace_user_info btinfo = BTUINFO_INIT;
++					(void)backtrace_user(bt, 6, NULL, &btinfo);
++				}
++				const char *desc = reason ? exit_reason_get_string_desc(reason) : NULL;
++				char line[1024];
++				int n = snprintf(line, sizeof(line),
++				    "PONG EXIT[%u] %s[%d] sig=%d st=%d cs=%u exc=%d/0x%llx/0x%llx ns=%u/0x%llx pc=0x%llx lr=0x%llx fp=0x%llx sp=0x%llx esr=0x%x far=0x%llx x0=0x%llx x16=0x%llx base=0x%llx dyld=0x%llx sc_slide=0x%llx bt=[0x%lx,0x%lx,0x%lx,0x%lx,0x%lx,0x%lx] desc=%.200s\n",
++				    idx, comm, proc_getpid(p), sig, st, cs_kill ? 1u : 0u,
++				    ut ? ut->uu_exception : 0,
++				    ut ? (unsigned long long)ut->uu_code : 0ULL,
++				    ut ? (unsigned long long)ut->uu_subcode : 0ULL,
++				    reason ? reason->osr_namespace : 0u,
++				    reason ? (unsigned long long)reason->osr_code : 0ULL,
++				    (unsigned long long)pc, (unsigned long long)lr,
++				    (unsigned long long)fp, (unsigned long long)sp,
++				    esr, (unsigned long long)far,
++				    (unsigned long long)x0, (unsigned long long)x16,
++				    (unsigned long long)main_base, (unsigned long long)dyld_base,
++				    (unsigned long long)sc_slide,
++				    (unsigned long)bt[0], (unsigned long)bt[1], (unsigned long)bt[2],
++				    (unsigned long)bt[3], (unsigned long)bt[4], (unsigned long)bt[5],
++				    desc ? desc : "none");
++				if (n > 0) {
++					int clamped = n < (int)sizeof(line) ? n : (int)sizeof(line) - 1;
++					pong_ramoops_diagnostic_write(line, clamped);
++					printf("%s", line);
++				}
++			}
++		}
+ 	}
+ #endif
+ 
