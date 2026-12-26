@@ -29,5 +29,4 @@ Nothing Phone (2)（Pong / SM8475）的UniXNU macOS 27.3构建
 
 ## 构建
 
-git clone https://github.com/Chengdong-Yu/UniXNU-pong
 我猜你不想看溜溜梅写的教程，把仓库扔给你的LLM然后告诉他去看UniXNU Linux构建链或者用macOS Xcode给你编译出来可用的macOS镜像+内核启动镜像，告诉他所需的固件等从手机上面拉取就行
