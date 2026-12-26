@@ -44,7 +44,8 @@ def header_for(abi, fixture_name):
     pure = {i for i, (t, _) in enumerate(slots) if t == PURE_TARGET}
     renames = []
     for base, (name, suffix) in abi['names'].items():
-        mangled = f'_ZN25IOMobileFramebufferLegacy{len(name)}{name}{suffix}'
+        prefix = '_ZNK' if PROTOTYPES.get(base, '').rstrip().endswith(' const') else '_ZN'
+        mangled = f'{prefix}25IOMobileFramebufferLegacy{len(name)}{name}{suffix}'
         slot = abi['methods'].get(base) or int(base[len('opaque'):])
         require(discriminator(mangled) == slots[slot][1], f'Reviewed name {name} has the diversity of slot {slot}')
         renames.append(f'#define {base} {name}\n')
@@ -71,7 +72,7 @@ def header_for(abi, fixture_name):
     static constexpr unsigned kRequestRect0={R['rect0']},kRequestRect1={R['rect1']},kRequestMasks={R['masks']},kRequestOptions={R['options']},kRequestDims={R['dims']},kRequestSurfaces={R['surfaces']},kRequestNext={R['next']};
     #define NATIVE_LEGACY_LEAVES(LEAF) {leaves}
     #define NATIVE_LEGACY_DEFAULT_SURFACE 1
-    #define NATIVE_LEGACY_CANCEL_SWAPS 1
+    #define NATIVE_LEGACY_CLEAR_SWAP_QUEUE 1
     {PROTECTION_DEFINE}{MACOS_CONSTANTS}static constexpr unsigned kLegacyDefaultSurface={D['default_surface']};
     {''.join(renames)}class IOMobileFramebufferLegacy : public IOService {{
      OSDeclareAbstractStructors(IOMobileFramebufferLegacy)
@@ -106,19 +107,36 @@ def header_for(abi, fixture_name):
      // to the current-swap slot {D['current']} for the original completion body.
      bool activateOnlyPendingSwap(const OriginalLegacySwapRequest *request) {{
       auto self=reinterpret_cast<unsigned char *>(this);
-      auto bytes=reinterpret_cast<const unsigned char *>(request);
-      const void *current=nullptr,*head=nullptr,*tail=nullptr,*next=nullptr,*previous=nullptr;
+      const void *current=nullptr,*head=nullptr,*tail=nullptr;
       memcpy(&current,self+{D['current']},8);memcpy(&head,self+{D['head']},8);memcpy(&tail,self+{D['tail']},8);
-      if(!request || current || head!=request)return false;
+      if(!request || current || !head)return false;
+      // IOMFB swap_enqueue (0xac30e58) can prepend urgent/priority swaps ([req+1748]==1 or
+      // swap_type not in {{0,2,9,12,13}}) ahead of an already-latched request in 0x2008.
+      // Verify request is still linked in 0x2008 and TAILQ_REMOVE it into current (0x2000),
+      // matching IOMFB's own unlink in slot 434 (0xac31b70..0xac31bbc).
+      unsigned char *expectedPrev=self+{D['head']};
+      const void *node=head;
+      unsigned hops=0;
+      while(node && node!=request && hops<256u) {{
+       auto *nb=const_cast<unsigned char *>(reinterpret_cast<const unsigned char *>(node));
+       expectedPrev=nb+{R['next']};
+       memcpy(&node,nb+{R['next']},8);
+       ++hops;
+      }}
+      if(node!=request)return false;
+      auto bytes=reinterpret_cast<const unsigned char *>(request);
+      const void *next=nullptr,*previous=nullptr;
       memcpy(&next,bytes+{R['next']},8);memcpy(&previous,bytes+{R['prev']},8);
-      if(previous!=self+{D['head']})return false;
+      if(previous!=expectedPrev)return false;
       if(next) {{
-       const void *link=self+{D['head']};
-       memcpy(const_cast<unsigned char *>(reinterpret_cast<const unsigned char *>(next))+{R['prev']},&link,8);
-      }} else if(tail!=bytes+{R['next']})return false;
+       memcpy(const_cast<unsigned char *>(reinterpret_cast<const unsigned char *>(next))+{R['prev']},&previous,8);
+      }} else if(tail!=bytes+{R['next']}) {{
+       return false;
+      }} else {{
+       memcpy(self+{D['tail']},&previous,8);
+      }}
+      memcpy(expectedPrev,&next,8);
       memcpy(self+{D['current']},&request,8);
-      if(next) {{memcpy(self+{D['head']},&next,8);}}
-      else {{const void *empty=nullptr,*emptyTail=self+{D['head']};memcpy(self+{D['head']},&empty,8);memcpy(self+{D['tail']},&emptyTail,8);}}
       return true;
      }}
      void free() override;

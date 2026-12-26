@@ -44,6 +44,7 @@ bool pong_baseband_service_classes_ready(void) {
 void sheng_adsp_probe(void);
 void sheng_audio_probe(void);
 void pong_slpi_probe(void);
+void pong_video_probe(void) __attribute__((weak_import));
 void sheng_battery_start(void);
 void PongBatteryStaticInit(void);
 volatile int32_t native_battery_stats[16];
@@ -72,5 +73,6 @@ void pong_power_start_optional(void) {
  if(h){PongBatteryStaticInit();if(!OSMetaClass::postModLoad(h))sheng_battery_start();}
  sheng_audio_probe();
  pong_slpi_probe();
+ if(pong_video_probe)pong_video_probe();
 }
 }

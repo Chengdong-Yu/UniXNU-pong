@@ -23,6 +23,7 @@ extern "C" IOReturn pong_macos_serial_key(uint8_t usage,uint8_t modifiers);
 extern "C" const uint32_t *pong_macos_dpu_front_buffer(void);
 extern "C" void sheng_adsp_probe(void);
 extern "C" void sheng_audio_probe(void) __attribute__((weak_import));
+extern "C" void pong_video_probe(void) __attribute__((weak_import));
 extern "C" void pong_macos_battery_start(void) __attribute__((weak_import));
 extern "C" bool pong_usb_host_start(bool vbusSource);
 extern "C" bool pong_usb_host_root_awake(void);
@@ -957,6 +958,7 @@ static void worker(void *,wait_result_t) {
    if(!dualRole)sheng_adsp_probe();
    sheng_audio_probe();
   }
+  if(pong_video_probe)pong_video_probe();
   bool hosting=false;
   bool hostAttempted=false;
   bool hostDeferred=false;

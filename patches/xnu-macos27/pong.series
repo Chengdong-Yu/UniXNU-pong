@@ -44,3 +44,4 @@ pong/pe-nested-panic-null-info.patch
 pong/macos-panic-bt.patch
 pong/macos-ws-abort-diag.patch
 pong/macos-bluetooth-runtime.patch
+pong/macos-sm8475-prime-core.patch

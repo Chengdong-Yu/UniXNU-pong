@@ -67,7 +67,10 @@ static int factoryNvDiscoverLocked() {
 static int factoryNvRead(unsigned slot,uint64_t offset,void *destination,uint32_t bytes,uint64_t *total) {
   if(slot>=4||!total||(bytes&&!destination)||!gHost.lock)return EINVAL;
   *total=0;IOLockLock(gHost.lock);
-  int result=factoryNvDiscoverLocked();
+  while(!(gSlotFreeMask&1U)&&gHost.ready&&!gHost.poisoned)IOLockSleep(gHost.lock,&gSlotFreeMask,THREAD_UNINT);
+  const bool took0=(gSlotFreeMask&1U)!=0;
+  if(took0){gSlotFreeMask&=~1U;__atomic_fetch_add(&gSlotsBusy,1,__ATOMIC_RELAXED);}
+  int result=took0?factoryNvDiscoverLocked():EIO;
   if(!result) {
     const auto &part=gFactoryNv[slot];const uint64_t size=part.blocks*4096;
     *total=size;
@@ -82,8 +85,9 @@ static int factoryNvRead(unsigned slot,uint64_t offset,void *destination,uint32_
       out+=copy;offset+=copy;left-=copy;
       // Let APFS and other legitimate storage clients make progress
       // between completed bounded DMA transfers, never during ownership.
-      if(left){IOLockUnlock(gHost.lock);IOLockLock(gHost.lock);}
+      if(left){if(took0){__atomic_fetch_sub(&gSlotsBusy,1,__ATOMIC_RELAXED);gSlotFreeMask|=1U;IOLockWakeup(gHost.lock,&gSlotFreeMask,true);}IOLockUnlock(gHost.lock);IOLockLock(gHost.lock);while(!(gSlotFreeMask&1U)&&gHost.ready&&!gHost.poisoned)IOLockSleep(gHost.lock,&gSlotFreeMask,THREAD_UNINT);if(!(gSlotFreeMask&1U)){result=EIO;break;}gSlotFreeMask&=~1U;__atomic_fetch_add(&gSlotsBusy,1,__ATOMIC_RELAXED);}
     }
   }
+  if(took0){__atomic_fetch_sub(&gSlotsBusy,1,__ATOMIC_RELAXED);gSlotFreeMask|=1U;IOLockWakeup(gHost.lock,&gSlotFreeMask,true);}
   IOLockUnlock(gHost.lock);return result;
 }

@@ -19,6 +19,7 @@ extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" IOService *native_legacy_display_allocate(void);
 extern "C" void pong_legacy_initialize(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 extern "C" void pong_backlight_start(IOService *display) __attribute__((weak_import));
+extern "C" void pong_video_boot_sample(void) __attribute__((weak_import));
 extern "C" volatile uint64_t native_legacy_center_half[2];
 extern "C" bool arm_vm_excluded_range(pmap_paddr_t,pmap_paddr_t *,pmap_paddr_t *);
 extern "C" bool arm_vm_outside_range(unsigned,pmap_paddr_t *,pmap_paddr_t *);
@@ -325,6 +326,7 @@ void pong_macos_gop_boot_sample(void)
           __atomic_load_n(&pong_gop_rejected_surfaces, __ATOMIC_RELAXED),
           __atomic_load_n(&pong_gop_observed[10], __ATOMIC_RELAXED));
     IOService *root = IOService::getServiceRoot();
+    if (&pong_video_boot_sample) pong_video_boot_sample();
     IOLog("Pong display dependencies: IOKit busy=%u clock_source=%u clock_root=%u clock_manager=%u clock_daemon=%u network_stack=%u ethernet=%u wifi=%u\n",
           root ? root->getBusyState() : 0, unsigned(timeSyncTimeReady()),
           unsigned(hasMatchedService("IOTimeSyncRootService")), unsigned(hasMatchedService("IOTimeSyncClockManager")),

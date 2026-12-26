@@ -864,7 +864,8 @@ native_dpu::Geometry normalizeViewportGeom(uint32_t layerIdx, const native_dpu::
     if (!gViewport.active || !gViewport.dw || !gViewport.dh) return in;
     native_dpu::Geometry g = in;
     if (layerIdx == 0U && g.sx == 0U && g.sy == 0U &&
-        g.sw == PongMacDisplayMode::Width && g.sh == PongMacDisplayMode::Height) {
+        g.dx == gViewport.dx && g.dy == gViewport.dy &&
+        g.dw == gViewport.dw && g.dh == gViewport.dh) {
         g.dx = 0U; g.dy = 0U;
         g.dw = PongMacDisplayMode::Width; g.dh = PongMacDisplayMode::Height;
         return g;
@@ -1141,8 +1142,19 @@ bool pongOpsPresentWithBackground(void *, const native_dpu::LayerDesc *layers, u
     if (activeCount > 0 && activeIdx[0] == 0U) {
         const auto &G0 = layers[0].geom;
         ViewportRect want = gViewport;
+        static uint32_t sLoggedL0Geom;
+        if (sLoggedL0Geom < 4U) {
+            static uint32_t lastSw, lastSh, lastDx, lastDy, lastDw, lastDh;
+            if (sLoggedL0Geom == 0U || G0.sw != lastSw || G0.sh != lastSh ||
+                G0.dx != lastDx || G0.dy != lastDy || G0.dw != lastDw || G0.dh != lastDh) {
+                ++sLoggedL0Geom;
+                lastSw = G0.sw; lastSh = G0.sh; lastDx = G0.dx; lastDy = G0.dy; lastDw = G0.dw; lastDh = G0.dh;
+                IOLog("Pong DPU L0 geom #%u: src=(%u,%u %ux%u) dst=(%u,%u %ux%u)\n",
+                      sLoggedL0Geom, G0.sx, G0.sy, G0.sw, G0.sh, G0.dx, G0.dy, G0.dw, G0.dh);
+            }
+        }
         const bool fullSrc = (G0.sx == 0U && G0.sy == 0U &&
-                              G0.sw == PongMacDisplayMode::Width && G0.sh == PongMacDisplayMode::Height);
+                              G0.sw >= 540U && G0.sh >= 1200U);
         if (fullSrc) {
             if (G0.dx == 0U && G0.dy == 0U &&
                 G0.dw == PongMacDisplayMode::Width && G0.dh == PongMacDisplayMode::Height) {
@@ -1622,7 +1634,33 @@ extern "C" void pong_macos_dpu_set_complete_hook(void (*fn)(void *), void *ctx)
 }
 
 extern "C" bool pong_macos_dpu_multilayer_active(void) { return smmuStage1Active; }
+extern "C" bool pong_macos_dpu_viewport(uint32_t *dx, uint32_t *dy, uint32_t *dw, uint32_t *dh)
+{
+    const ViewportRect v = gViewport;
+    if (!v.active || !v.dw || !v.dh) return false;
+    if (dx) *dx = v.dx;
+    if (dy) *dy = v.dy;
+    if (dw) *dw = v.dw;
+    if (dh) *dh = v.dh;
+    return true;
+}
 extern "C" const uint32_t *pong_macos_dpu_front_buffer(void) { return nullptr; }
 extern "C" void *pong_macos_dpu_back_buffer(void) { return nullptr; }
 extern "C" bool pong_macos_dpu_present_buffer(void *) { return false; }
 extern "C" int pong_macos_dpu_complete(void) { return -1; }
+
+extern "C" void pong_dpu_boot_sample(void)
+{
+    const uint32_t cf = mdp ? read(mdp, ctl + CtlFlush) : 0u;
+    const uint32_t cs = mdp ? read(mdp, ctl + CtlStart) : 0u;
+    const uint32_t is = mdp ? read(mdp, InterruptStatus) : 0u;
+    const uint32_t ie = mdp ? read(mdp, InterruptEnable) : 0u;
+    const uint32_t di = dsi ? read(dsi, DsiInterrupt) : 0u;
+    const uint32_t df = dsi ? read(dsi, DsiFifo) : 0u;
+    const uint32_t fsr = context ? read(context, CbFsr) : 0u;
+    IOLog("Pong DPU LIVE: st=%u blk=%u pend=%u man=%u pmask=%#x act=%#x done=%u lease=%u rej=%u pfail=%u inc=%u flush=%#x start=%#x is=%#x ie=%#x dsi=%#x fifo=%#x fsr=%#x\n",
+          unsigned(backendStarted), unsigned(backendBlanked), unsigned(pending), unsigned(manualMode),
+          pipeMask, activePipeMask, completedFrames, unsigned(dsiDisplayLeaseHeld),
+          gLoggedRejects, gLoggedPresentFail, gLoggedIncomplete,
+          cf, cs, is, ie, di, df, fsr);
+}

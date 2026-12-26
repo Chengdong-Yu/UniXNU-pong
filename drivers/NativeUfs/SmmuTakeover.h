@@ -146,3 +146,31 @@ static const char *configureUfsSmmu(const UfsSmmuPlan &p, uint16_t stream, Read 
     return "SMMU stream mapping readback";
   return nullptr;
 }
+
+static constexpr uint32_t kUfsSmmuTcr36 = 28U | (1U << 23);
+static constexpr uint32_t kUfsSmmuMairWb = 0xffU;
+static constexpr uint32_t kUfsSmmuSctlrOn = 1U | (1U << 5) | (1U << 6);
+static constexpr uint32_t kUfsSmmuFaults = 0xc00001feU;
+static constexpr uint64_t kUfsSmmuBlockWbIs =
+    (1ULL << 11) | (1ULL << 10) | (3ULL << 8) | (1ULL << 6) | 1ULL;
+
+static inline bool ufsSmmuSupports36BitStage1(uint32_t idr0, uint32_t idr2, uint32_t *tcr2Out)
+{
+  if (!(idr0 & (1U << 30)) || !(idr2 & (1U << 12))) return false;
+  const unsigned ias = ufsSmmuAddressBits(idr2 & 15U);
+  const unsigned oasCode = (idr2 >> 4) & 15U;
+  const unsigned oas = ufsSmmuAddressBits(oasCode);
+  if (ias < 36U || oas < 36U) return false;
+  if (tcr2Out) {
+    const uint32_t paSize = oasCode <= 5U ? oasCode : 1U;
+    *tcr2Out = paSize | (7U << 15);
+  }
+  return true;
+}
+
+static inline void ufsSmmuFillIdentityL1(uint64_t *l1, uint64_t tblPa)
+{
+  for (unsigned i = 0; i < 512; ++i) l1[i] = 0;
+  l1[0] = (tblPa & ~0xfffULL) | 3ULL;
+  for (uint64_t g = 2; g < 64; ++g) l1[g] = (g << 30) | kUfsSmmuBlockWbIs;
+}

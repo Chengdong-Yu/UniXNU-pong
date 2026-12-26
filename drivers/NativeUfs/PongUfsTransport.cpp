@@ -13,6 +13,11 @@
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <kern/thread.h>
+#include <kern/sched_prim.h>
+extern "C" {
+#include <kern/ast.h>
+}
+#include <machine/machine_routines.h>
 #include <mach/mach_time.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
@@ -41,12 +46,16 @@ extern "C" const OSMetaClass *native_source_storage_parent(void);
 // aggregate, so weak imports retain the single-owner storage-only profile.
 extern "C" bool pong_smmu_lease_lock(void) __attribute__((weak_import));
 extern "C" void pong_smmu_lease_unlock(void) __attribute__((weak_import));
+extern "C" IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+extern "C" IOReturn armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
 
 namespace {
 #include "RootTransportLayout.h"
 #include "RootDiagnostics.h"
 #include "TransferPoll.h"
+#include "CompletionWait.h"
 #include "SmmuTakeover.h"
+#include "WriteBooster.h"
 static UfsRootDiagnostics gRootDiagnostic;
 struct UfsHost {
   OSSharedPtr<IOMemoryMap> hcMap, smmuMap;
@@ -129,6 +138,7 @@ static IOReturn recordTransport(IOReturn result, uint32_t ocs) {
   if (gHost.smmu && gHost.cb) {
     gRootDiagnostic.gfsr = read32(gHost.smmu, 0x48);
     gRootDiagnostic.gsyn = read32(gHost.smmu, 0x54);
+    gRootDiagnostic.sctlr = read32(gHost.cb, 0x0);
     gRootDiagnostic.fsr = read32(gHost.cb, 0x58);
     gRootDiagnostic.fsyn = read32(gHost.cb, 0x68);
     gRootDiagnostic.far = uint64_t(read32(gHost.cb, 0x60)) | (uint64_t(read32(gHost.cb, 0x64)) << 32);
@@ -148,9 +158,214 @@ static void cacheInvalidate(const void *start, size_t size) {
     __asm__ volatile("dc ivac, %0" :: "r"(at) : "memory");
   __asm__ volatile("dsb sy" ::: "memory");
 }
+static void cacheClean(const void *start, size_t size) {
+  uintptr_t end = reinterpret_cast<uintptr_t>(start) + size;
+  for (uintptr_t at = reinterpret_cast<uintptr_t>(start) & ~uintptr_t(63); at < end; at += 64)
+    __asm__ volatile("dc cvac, %0" :: "r"(at) : "memory");
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+static inline void ufsCoherentRelease() { __asm__ volatile("dsb sy" ::: "memory"); }
+static inline void ufsCoherentAcquire() { __asm__ volatile("dmb oshld" ::: "memory"); }
 static void hostWrite(unsigned offset, uint32_t value) { write32(gHost.hc, offset, value); }
+
+static uint32_t hostCompletionCount(unsigned slot);
+static bool hostInterruptMode(void);
+static void hostWaitCompletion(unsigned slot, uint32_t seen, uint64_t started);
+static void hostWaitDone(uint64_t started);
 #include "RootQueue.h"
 #include "RootCommands.h"
+
+constexpr uint32_t kUfsIrq = 265 + 32;
+static bool gIrqMode = false;
+static uint32_t gWaitMode = kUfsWaitSpin;
+static uint32_t gSpinUs = 200;
+static uint64_t gSpinTicks = 0;
+static uint32_t gSpinTicksUs = ~0U;
+static volatile uint32_t gIrqCount = 0;
+static volatile uint64_t gIrqWakes = 0;
+static int32_t gUfsCoherentProbed = 0;
+static IOBufferMemoryDescriptor *gUfsSmmuTable = nullptr;
+
+static uint32_t hostCompletionCount(unsigned slot) {
+  return __atomic_load_n(&gSlotGen[slot], __ATOMIC_ACQUIRE);
+}
+static bool hostInterruptMode(void) { return gIrqMode; }
+static void hostWaitDone(uint64_t) {}
+
+static void hostWaitCompletion(unsigned slot, uint32_t seen, uint64_t started) {
+  if (gSpinUs != gSpinTicksUs) {
+    nanoseconds_to_absolutetime(uint64_t(gSpinUs) * 1000, &gSpinTicks);
+    gSpinTicksUs = gSpinUs;
+  }
+  const uint64_t now = mach_absolute_time();
+  const bool canBlock = preemption_enabled();
+  const bool preemptPending = canBlock && (*ast_pending() & AST_PREEMPTION) != 0;
+  const uint64_t effSpin = ufsAdaptiveSpinTicks(gSpinTicks, __atomic_load_n(&gSlotsBusy, __ATOMIC_RELAXED));
+  const UfsWaitStep step = ufsWaitStep(gWaitMode, hostInterruptMode(), canBlock, preemptPending, now - started, effSpin);
+  if (step == UfsWaitStep::Spin) {
+    __builtin_arm_wfe();
+    return;
+  }
+  if (step == UfsWaitStep::Pause) {
+    IODelay(2);
+    return;
+  }
+  assert_wait_timeout((event_t)(uintptr_t)&gSlotGen[slot], THREAD_UNINT, 1000, NSEC_PER_USEC);
+  if (hostCompletionCount(slot) != seen) {
+    clear_wait(current_thread(), THREAD_AWAKENED);
+    return;
+  }
+  thread_block(THREAD_CONTINUE_NULL);
+}
+
+static void hostInterrupt(void *) {
+  if (read32(gHost.hc, 0x20) & 1) {
+    write32(gHost.hc, 0x20, 1);
+    __asm__ volatile("dsb sy" ::: "memory");
+  }
+  __atomic_add_fetch(&gIrqCount, 1, __ATOMIC_RELAXED);
+  uint32_t done = __atomic_load_n(&gOutstanding, __ATOMIC_ACQUIRE) & ~read32(gHost.hc, 0x58);
+  while (done) {
+    const unsigned entry = static_cast<unsigned>(__builtin_ctz(done));
+    done &= done - 1;
+    const int slot = gEntrySlot[entry];
+    if (slot < 0) continue;
+    __atomic_add_fetch(&gSlotGen[slot], 1, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&gIrqWakes, 1, __ATOMIC_RELAXED);
+    thread_wakeup((event_t)(uintptr_t)&gSlotGen[slot]);
+  }
+}
+
+static bool ufsAtosCheck(uintptr_t cb, uint64_t pa) {
+  const uint64_t page = pa & ~0xfffULL;
+  write32(cb, 0x800, static_cast<uint32_t>(page));
+  write32(cb, 0x804, static_cast<uint32_t>(page >> 32));
+  __asm__ volatile("dsb sy" ::: "memory");
+  uint32_t spin = 0;
+  while ((read32(cb, 0x8f0) & 1U) && ++spin < 100000U) {}
+  if (spin >= 100000U) return false;
+  const uint32_t parLo = read32(cb, 0x50), parHi = read32(cb, 0x54);
+  if (parLo & 1U) return false;
+  const uint64_t out = ((static_cast<uint64_t>(parHi) << 32) | parLo) & 0x0000fffffffff000ULL;
+  return out == page;
+}
+
+static void ufsSmmuRollbackBypass(uintptr_t cb) {
+  write32(cb, 0x0, 0);
+  __asm__ volatile("dsb sy; isb" ::: "memory");
+  const uint32_t fsr = read32(cb, 0x58);
+  if (fsr & (1U << 30)) write32(cb, 0x8, 1U);
+  if (fsr & kUfsSmmuFaults) write32(cb, 0x58, fsr);
+  write32(cb, 0x618, 0);
+  write32(cb, 0x7f0, 0);
+  __asm__ volatile("dsb sy; isb" ::: "memory");
+  for (unsigned spin = 0; spin < 100000U && (read32(cb, 0x7f4) & 1U); ++spin) {}
+}
+
+static bool enableUfsStage1Coherent() {
+  if (!gHost.smmu || !gHost.cb) return false;
+  const uint32_t idr0 = read32(gHost.smmu, 0x20), idr2 = read32(gHost.smmu, 0x28);
+  uint32_t tcr2 = 0;
+  if (!ufsSmmuSupports36BitStage1(idr0, idr2, &tcr2)) return false;
+  IOBufferMemoryDescriptor *tbl = IOBufferMemoryDescriptor::inTaskWithOptions(
+      kernel_task,
+      IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous) | IOOptionBits(kIOMemoryMapperNone),
+      round_page(4096), PAGE_SIZE);
+  if (!tbl) return false;
+  uint64_t *l1 = static_cast<uint64_t *>(tbl->getBytesNoCopy());
+  IOByteCount segLen = 0;
+  const uint64_t tblPa = tbl->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone);
+  if (!l1 || !tblPa || (tblPa & 4095) || segLen < 4096 || tblPa >= (1ULL << 36)) {
+    tbl->release();
+    return false;
+  }
+  ufsSmmuFillIdentityL1(l1, tblPa);
+  cacheCivac(l1, 4096);
+
+  const uintptr_t cb = gHost.cb;
+  write32(cb, 0x0, 0);
+  __asm__ volatile("dsb sy; isb" ::: "memory");
+  write32(cb, 0x20, static_cast<uint32_t>(tblPa));
+  write32(cb, 0x24, static_cast<uint32_t>(tblPa >> 32));
+  write32(cb, 0x10, tcr2);
+  write32(cb, 0x30, kUfsSmmuTcr36);
+  write32(cb, 0x38, kUfsSmmuMairWb);
+  write32(cb, 0x618, 0);
+  write32(cb, 0x7f0, 0);
+  __asm__ volatile("dsb sy; isb" ::: "memory");
+  bool tlbOk = false;
+  for (unsigned spin = 0; spin < 100000U; ++spin) {
+    if (!(read32(cb, 0x7f4) & 1U)) { tlbOk = true; break; }
+  }
+  const uint32_t fsrPre = read32(cb, 0x58);
+  if (fsrPre & kUfsSmmuFaults) write32(cb, 0x58, fsrPre);
+  if (!tlbOk || read32(cb, 0x20) != static_cast<uint32_t>(tblPa) || read32(cb, 0x30) != kUfsSmmuTcr36) {
+    ufsSmmuRollbackBypass(cb);
+    tbl->release();
+    return false;
+  }
+  write32(cb, 0x0, kUfsSmmuSctlrOn);
+  __asm__ volatile("dsb sy; isb" ::: "memory");
+  bool ok = (read32(cb, 0x58) & kUfsSmmuFaults) == 0;
+  if (ok && !(idr0 & (1U << 26))) {
+    ok = ufsAtosCheck(cb, gHost.phys) && ((read32(cb, 0x58) & kUfsSmmuFaults) == 0);
+  }
+  if (!ok) {
+    ufsSmmuRollbackBypass(cb);
+    tbl->release();
+    return false;
+  }
+  gUfsSmmuTable = tbl;
+  return true;
+}
+
+static void probeUfsCoherence() {
+  uint32_t wanted = 1;
+  PE_parse_boot_argn("pong_ufs_coherent", &wanted, sizeof(wanted));
+  if (!wanted) { gUfsCoherent = false; gUfsCoherentProbed = -2; return; }
+  uint8_t *ref = static_cast<uint8_t *>(IOMallocData(4096));
+  if (!ref || hostRead4k(0, 1, 1, ref) != kIOReturnSuccess) {
+    if (ref) IOFreeData(ref, 4096);
+    gUfsCoherentProbed = -1;
+    return;
+  }
+  const char *why = nullptr;
+  if (!hostStopQueue(&why)) { IOFreeData(ref, 4096); gUfsCoherentProbed = -3; return; }
+  if (!enableUfsStage1Coherent()) {
+    (void)hostStartQueue(&why);
+    IOFreeData(ref, 4096);
+    gUfsCoherentProbed = -3;
+    return;
+  }
+  if (!hostStartQueue(&why)) {
+    ufsSmmuRollbackBypass(gHost.cb);
+    IOFreeData(ref, 4096);
+    gUfsCoherentProbed = -3;
+    return;
+  }
+  bool matched = true;
+  uint8_t *data = gSlotGeom[0].data;
+  for (unsigned round = 0; round < 3 && matched; ++round) {
+    memset(data, 0xa5 ^ round, 4096);
+    ufsCoherentRelease();
+    gUfsProbing = true;
+    const IOReturn st = hostRead4kSlot(gSlotGeom[0], 0, 1, 1);
+    gUfsProbing = false;
+    matched = (st == kIOReturnSuccess) && (memcmp(data, ref, 4096) == 0);
+  }
+  IOFreeData(ref, 4096);
+  if (matched) {
+    gUfsCoherent = true;
+    gUfsCoherentProbed = 1;
+  } else {
+    gUfsCoherent = false;
+    gUfsCoherentProbed = -4;
+    if (hostStopQueue(&why)) {
+      ufsSmmuRollbackBypass(gHost.cb);
+      (void)hostStartQueue(&why);
+    }
+  }
+}
 #include "RootLayout.h"
 #include "FactoryNv.h"
 
@@ -280,6 +495,30 @@ static bool transportFailure(const char *why) {
   return false;
 }
 
+static void hostConfigureWriteBooster() {
+  uint32_t wbWanted = 1;
+  PE_parse_boot_argn("pong_ufs_wb", &wbWanted, sizeof(wbWanted));
+  uint64_t report[12] = {};
+  ufsWbConfigure(
+    report,
+    wbWanted != 0U,
+    [](uint8_t *dst, uint32_t cap, uint32_t *outLen) -> int {
+      return hostQueryReadDesc(0x00, 0, dst, cap, outLen);
+    },
+    [](uint8_t idn, uint32_t *val) -> int {
+      return hostQueryRead(0x03, idn, val);
+    },
+    [](uint8_t idn, uint32_t *val) -> int {
+      return hostQueryRead(0x05, idn, val);
+    },
+    [](uint8_t idn) -> int {
+      return hostQuerySetWbFlagSafe(idn);
+    });
+  IOLog("PONG_UFS WB: state=%llu feat=%#llx type=%llu units=%llu life=%llu avail=%llu cur=%llu preserve=%llu flags=%#llx->%#llx set=%llu err=%#llx\n",
+        report[0], report[1], report[2], report[3], report[4], report[5],
+        report[10], report[11], report[6], report[7], report[8], report[9]);
+}
+
 static bool hostBringUp() {
   uint32_t requestWrites = 0;
   gHost.writable = PE_parse_boot_argn("pong_ufs_readwrite", &requestWrites, sizeof(requestWrites)) &&
@@ -293,18 +532,27 @@ static bool hostBringUp() {
   gRootDiagnostic.version = read32(gHost.hc, 8);
   recordTransport(kIOReturnNotReady, 15);
   gRootDiagnostic.stage = "DMA allocation";
+  unsigned allocSlots = kSlots;
+  uint32_t allocBytes = kDmaBytes;
   gHost.dma = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
-    IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous) | IOOptionBits(kIOMemoryMapperNone), kDmaBytes, 4096);
+    IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous) | IOOptionBits(kIOMemoryMapperNone), allocBytes, 4096);
+  if (!gHost.dma) {
+    allocSlots = 1;
+    allocBytes = kDmaBytesOneSlot;
+    gHost.dma = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+      IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous) | IOOptionBits(kIOMemoryMapperNone), allocBytes, 4096);
+  }
   gHost.lock = IOLockAlloc();
   if (!gHost.dma || !gHost.lock) return transportFailure("DMA allocation");
   gHost.virt = static_cast<uint8_t *>(gHost.dma->getBytesNoCopy());
   IOByteCount contiguous = 0;
   gHost.phys = gHost.dma->getPhysicalSegment(0, &contiguous, kIOMemoryMapperNone);
   gRootDiagnostic.dma = gHost.phys; gRootDiagnostic.contiguous = contiguous;
-  if (!gHost.virt || !gHost.phys || (gHost.phys & 4095) || contiguous < kDmaBytes ||
-      (!(gRootDiagnostic.cap & 0x01000000) && gHost.phys + kDmaBytes > 0x100000000ULL))
+  if (!gHost.virt || !gHost.phys || (gHost.phys & 4095) || contiguous < allocBytes ||
+      (!(gRootDiagnostic.cap & 0x01000000) && gHost.phys + allocBytes > 0x100000000ULL))
     return transportFailure("DMA address/contiguity");
-  bzero(gHost.virt, kDmaBytes); cacheCivac(gHost.virt, kDmaBytes);
+  bzero(gHost.virt, allocBytes); cacheCivac(gHost.virt, allocBytes);
+  hostSlotGeometryRegionA(allocSlots);
   gRootDiagnostic.stage = "quiesce firmware queue";
   const char *why = nullptr;
   if (!hostStopQueue(&why)) return transportFailure(why);
@@ -323,7 +571,13 @@ static bool hostBringUp() {
   gHost.smmu = mapPhys(0x15000000, 0x100000, gHost.smmuMap);
   if (!gHost.smmu) return transportFailure("SMMU map");
   auto read = [](unsigned offset) { return read32(gHost.smmu, offset); };
-  UfsSmmuPlan plan = planUfsSmmu(0xe0, gHost.phys, kDmaBytes, read, 78, 120);
+  // Keep top bank (banks-1, bank 74) untouched as the shared SM8475 bypass bank for QUP2/Bluetooth/Audio/USB.
+  // Pick a dedicated lower bank for UFS so Stage-1 WB-IS never breaks bypass consumers.
+  UfsSmmuPlan plan = planUfsSmmuBank(0xe0, gHost.phys, allocBytes, read, 78, 120, 2);
+  for (unsigned attempt = 3; plan.error && attempt < 12; ++attempt) {
+    UfsSmmuPlan cand = planUfsSmmuBank(0xe0, gHost.phys, allocBytes, read, 78, 120, attempt);
+    if (!cand.error) { plan = cand; break; }
+  }
   gRootDiagnostic.smmuId1 = read(0x24); gRootDiagnostic.smmuId2 = read(0x28);
   gRootDiagnostic.smmuSlot = plan.slot; gRootDiagnostic.smr = plan.smr; gRootDiagnostic.s2cr = plan.s2cr;
   unsigned rawBanks = gRootDiagnostic.smmuId1 & 255, rawGroups = read(0x20) & 255;
@@ -372,6 +626,21 @@ static bool hostBringUp() {
   gHost.blocks = uint64_t(last) + 1;
   IOLog("PONG_UFS: transport ready LUN=0 block=4096 blocks=%llu; WRITE(10) FUA=%s; writes stay inside declared SHNGROOT windows\n",
         gHost.blocks, gHost.writable ? "enabled" : "disabled");
+  hostConfigureWriteBooster();
+  PE_parse_boot_argn("pong_ufs_fua", &gPongUfsFua, sizeof(gPongUfsFua));
+  PE_parse_boot_argn("pong_ufs_wait", &gWaitMode, sizeof(gWaitMode));
+  PE_parse_boot_argn("pong_ufs_spin", &gSpinUs, sizeof(gSpinUs));
+  probeUfsCoherence();
+  uint32_t irqWanted = 1;
+  PE_parse_boot_argn("pong_ufs_irq", &irqWanted, sizeof(irqWanted));
+  if (irqWanted && armcpu_spi_attach && armcpu_spi_attach(kUfsIrq, false, hostInterrupt, nullptr, nullptr, nullptr) == kIOReturnSuccess) {
+    hostWrite(0x20, 1);
+    hostWrite(0x24, 1);
+    gIrqMode = true;
+  }
+  IOLog("PONG_UFS OPT: bank=%u slots=%u dataMax=%u coherent=%d(probe=%d) irq=%u wait=%u spin=%uus fua=%u\n", gRootDiagnostic.s2cr & 255U,
+        gSlotCount, kDataMax, gUfsCoherent ? 1 : 0, gUfsCoherentProbed,
+        gIrqMode ? 1 : 0, gWaitMode, gSpinUs, gPongUfsFua);
   __atomic_store_n(&gWifiUfsReady,1,__ATOMIC_RELEASE);
   return true;
 }
@@ -689,7 +958,8 @@ IOReturn PongUfsBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block
   if (!online || !gHost.ready) return kIOReturnNotReady;
   uint64_t done = 0, bytes = count * kRootLogicalBlock;
   IOReturn result = kIOReturnSuccess;
-  IOLockLock(mutex);
+  const bool lockWindow = write || (((window.baseByte + block * kRootLogicalBlock) | bytes) & 4095);
+  if (lockWindow) IOLockLock(mutex);
   while (done < bytes) {
     const uint64_t absolute = window.baseByte + block * kRootLogicalBlock + done;
     const uint32_t inside = static_cast<uint32_t>(absolute & 4095);
@@ -698,6 +968,7 @@ IOReturn PongUfsBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block
     uint32_t physicalBlocks = static_cast<uint32_t>((inside + wanted + 4095) / 4096);
     uint64_t available = uint64_t(physicalBlocks) * 4096 - inside;
     uint64_t take = wanted < available ? wanted : available;
+    const bool partial = inside != 0 || take != uint64_t(physicalBlocks) * 4096;
     if (write) {
       uint64_t writeStart = absolute & ~UINT64_C(4095);
       uint64_t writeEnd = writeStart + uint64_t(physicalBlocks) * 4096;
@@ -707,36 +978,29 @@ IOReturn PongUfsBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block
         break;
       }
     }
-    // As in Sheng's window reader, the window owns its bounce storage.
-    // IOMemoryDescriptor copying can enter VM/descriptor locks: it must not
-    // run while holding the shared controller queue/DMA owner. Only raw
-    // copies to this resident allocation occur under the host queue lock.
-    // The window mutex still serializes partial-block read/modify/write;
-    // declared windows are disjoint and factory NV uses another LUN.
-    if (!write || inside || take != uint64_t(physicalBlocks) * 4096)
-      result = hostRead4k(0, absolute / 4096, physicalBlocks, bounce);
+    const unsigned s = acquireSlot();
+    if (s >= gSlotCount) { result = kIOReturnNotReady; break; }
+    const UfsSlot &slot = gSlotGeom[s];
+    if (!write || partial) {
+      result = hostRead4kSlot(slot, 0, absolute / 4096, physicalBlocks);
+    }
 #if PONG_MACOS_STORAGE
-    if (result == kIOReturnSuccess && !verifyRootRead(window, absolute / VR_BLOCK_BYTES, physicalBlocks, bounce))
+    if (result == kIOReturnSuccess && !verifyRootRead(window, absolute / VR_BLOCK_BYTES, physicalBlocks, slot.data))
       result = kIOReturnIOError;
 #endif
     if (result == kIOReturnSuccess) {
-      const uint64_t copied = write ? buffer->readBytes(done, bounce + inside, take) :
-                                     buffer->writeBytes(done, bounce + inside, take);
+      const uint64_t copied = write ? buffer->readBytes(done, slot.data + inside, take) :
+                                      buffer->writeBytes(done, slot.data + inside, take);
       if (copied != take) result = kIOReturnUnderrun;
       else if (write) {
-        IOLockLock(gHost.lock);
-        if (!gHost.ready || gHost.poisoned || !hostIdle()) result = kIOReturnNotReady;
-        else {
-          bcopy(bounce, gHost.virt + kDataOffset, uint64_t(physicalBlocks) * 4096);
-          result = hostWrite4kLocked(0, absolute / 4096, physicalBlocks);
-        }
-        IOLockUnlock(gHost.lock);
+        result = hostWrite4kSlot(slot, 0, absolute / 4096, physicalBlocks, gPongUfsFua != 0);
       }
     }
+    releaseSlot(s);
     if (result != kIOReturnSuccess) break;
     done += take;
   }
-  IOLockUnlock(mutex);
+  if (lockWindow) IOLockUnlock(mutex);
   if (result != kIOReturnSuccess && result != kIOReturnNotWritable)
     transportFailure(write ? "block write failed" : "block read failed");
   completion->action(completion->target, completion->parameter, result, done);
@@ -1000,14 +1264,7 @@ static int storeWrite(uint64_t relative, uint32_t blocks, const void *source, bo
   auto *bytes = static_cast<const uint8_t *>(source);
   while (blocks) {
     const uint32_t count = MIN(blocks, uint32_t(kDataMax / VR_BLOCK_BYTES));
-    IOLockLock(gHost.lock);
-    IOReturn status = kIOReturnNotReady;
-    if (gHost.ready && !gHost.poisoned && hostIdle()) {
-      memcpy(gHost.virt + kDataOffset, bytes, count * VR_BLOCK_BYTES);
-      status = hostWrite4kLocked(0, gStoreFirstBlock + relative, count, fua);
-    }
-    IOLockUnlock(gHost.lock);
-    if (status != kIOReturnSuccess) return 0;
+    if (hostWrite4kBuffer(0, gStoreFirstBlock + relative, count, bytes, fua) != kIOReturnSuccess) return 0;
     bytes += count * VR_BLOCK_BYTES;
     relative += count;
     blocks -= count;

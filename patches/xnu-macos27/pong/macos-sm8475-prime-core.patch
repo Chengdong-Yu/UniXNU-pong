@@ -1,0 +1,76 @@
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -210,6 +210,9 @@
+ 
+ /* Allow foreground to decay past default to resolve inversions */
+ #define DEFAULT_DECAY_BAND_LIMIT ((BASEPRI_FOREGROUND - BASEPRI_DEFAULT) + 2)
++#if defined(ARM64_BOARD_CONFIG_PONG)
++static uint32_t pong_prime_core = 1;
++#endif
+ int             sched_pri_decay_band_limit = DEFAULT_DECAY_BAND_LIMIT;
+ 
+ /* Defaults for timer deadline profiling */
+@@ -530,6 +533,10 @@
+ 	if (PE_parse_boot_argn("direct_handoff", &direct_handoff, sizeof(direct_handoff))) {
+ 		allow_direct_handoff = direct_handoff;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_PONG)
++	PE_parse_boot_argn("pong_prime_core", &pong_prime_core, sizeof(pong_prime_core));
++	kprintf("Pong scheduler: prime-core ordering enabled=%u (X2 cpu7 -> A710 cpu4-6 -> A510 cpu0-3)\n", pong_prime_core);
++#endif
+ 
+ #if DEVELOPMENT || DEBUG
+ 	if (PE_parse_boot_argn("enable_skstsct", &enable_task_set_cluster_type, sizeof(enable_task_set_cluster_type))) {
+@@ -5144,6 +5151,20 @@
+ 					 * that needn't be avoided, don't continue running on the same core.
+ 					 */
+ 					if (!(bit_test(processor->processor_set->perfcontrol_cpu_migration_bitmask, processor->cpu_id) && non_avoided_idle_map != 0)) {
++#if defined(ARM64_BOARD_CONFIG_PONG)
++						if (pong_prime_core && thread->sched_pri < BASEPRI_RTQUEUES) {
++							const bool want_big = (thread->sched_pri >= BASEPRI_DEFAULT);
++							if (want_big && ((processor->cpu_id < 7 && (idle_map & (1ULL << 7))) ||
++							    (processor->cpu_id < 4 && (idle_map & 0x70ULL)))) {
++								processor = PROCESSOR_NULL;
++								break;
++							}
++							if (!want_big && processor->cpu_id >= 4 && (idle_map & 0x0fULL)) {
++								processor = PROCESSOR_NULL;
++								break;
++							}
++						}
++#endif
+ 						return processor;
+ 					}
+ 				}
+@@ -5248,7 +5269,31 @@
+ 		/*
+ 		 * Fall back to any remaining idle cores if none of the preferred ones and non-avoided ones are available.
+ 		 */
++#if defined(ARM64_BOARD_CONFIG_PONG)
++		if (pong_prime_core && idle_map != 0) {
++			if (thread->sched_pri >= BASEPRI_DEFAULT) {
++				if (idle_map & (1ULL << 7)) {
++					cpuid = 7;
++				} else if (idle_map & 0x70ULL) {
++					cpuid = lsb_first(idle_map & 0x70ULL);
++				} else {
++					cpuid = lsb_first(idle_map);
++				}
++			} else {
++				if (idle_map & 0x0fULL) {
++					cpuid = lsb_first(idle_map & 0x0fULL);
++				} else if (idle_map & 0x70ULL) {
++					cpuid = lsb_first(idle_map & 0x70ULL);
++				} else {
++					cpuid = lsb_first(idle_map);
++				}
++			}
++		} else {
++			cpuid = lsb_first(idle_map);
++		}
++#else
+ 		cpuid = lsb_first(idle_map);
++#endif
+ 		if (cpuid >= 0) {
+ 			processor = processor_array[cpuid];
+ 			return processor;
