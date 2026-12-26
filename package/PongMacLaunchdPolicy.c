@@ -27,7 +27,7 @@
 #define WS_PLIST_PATH LIB_PREFS_DIR "/com.apple.windowserver.plist"
 #define WS_DISPLAYS_PLIST_PATH LIB_PREFS_DIR "/com.apple.windowserver.displays.plist"
 #define WS_DISPLAYS_RESET_MARK LIB_PREFS_DIR "/.pong-ws-displays-hidpi-v3"
-#define WS_DISPLAYS_CLEAN_MARK LIB_PREFS_DIR "/.pong-ws-displays-bplist-rot270-v6"
+#define WS_DISPLAYS_CLEAN_MARK LIB_PREFS_DIR "/.pong-ws-displays-bplist-rot270-hidpi-v7"
 #define LAUNCH_AGENTS_DIR DATA_PATH "/Library/LaunchAgents"
 #define ROTATE_AGENT_PATH LAUNCH_AGENTS_DIR "/org.unixnu.pong-rotate.plist"
 #define ROTATE_PREF_PATH LIB_PREFS_DIR "/.pong-rotation-deg"
@@ -111,13 +111,23 @@ ensure_display_override(proc_t process, vfs_context_t vfs, mount_t mount, user_a
 		"\t<key>DisplayProductName</key>\n"
 		"\t<string>Pong Display</string>\n"
 		"\t<key>target-default-ppmm</key>\n"
-		"\t<real>15.5</real>\n"
+		"\t<real>7.8</real>\n"
 		"\t<key>default-resolution</key>\n"
-		"\t<data>AAACHAAABLYAAAABACAAAA==</data>\n"
+		"\t<data>AAAEOAAACWwAAAABACAAAA==</data>\n"
 		"\t<key>scale-resolutions</key>\n"
 		"\t<array>\n"
-		"\t\t<data>AAACHAAABLYAAAABACAAAA==</data>\n"
-		"\t\t<data>AAACHAAABLYAAAAJACAAAA==</data>\n"
+		"\t\t<data>AAAEOAAACWwAAAABACAAAA==</data>\n"
+		"\t\t<data>AAAEOAAACWwAAAAJACAAAA==</data>\n"
+		"\t\t<data>AAACHAAABLYAAAABAAAAAA==</data>\n"
+		"\t\t<data>AAAFAAAACyoAAAABACAAAA==</data>\n"
+		"\t\t<data>AAAFAAAACyoAAAAJACAAAA==</data>\n"
+		"\t\t<data>AAACgAAABZUAAAABAAAAAA==</data>\n"
+		"\t\t<data>AAAFoAAADJAAAAABACAAAA==</data>\n"
+		"\t\t<data>AAAFoAAADJAAAAAJACAAAA==</data>\n"
+		"\t\t<data>AAAC0AAABkgAAAABAAAAAA==</data>\n"
+		"\t\t<data>AAAGQAAADfYAAAABACAAAA==</data>\n"
+		"\t\t<data>AAAGQAAADfYAAAAJACAAAA==</data>\n"
+		"\t\t<data>AAADIAAABvsAAAABAAAAAA==</data>\n"
 		"\t\t<data>AAAEOAAACWwAAAABAAAAAA==</data>\n"
 		"\t</array>\n"
 		"</dict></plist>\n";
@@ -130,7 +140,7 @@ ensure_display_override(proc_t process, vfs_context_t vfs, mount_t mount, user_a
 		bool matches = false;
 		if (vnode_getattr(node, &attr, vfs) == 0 && vnode_isreg(node) && vnode_mount(node) == mount &&
 		    VATTR_IS_SUPPORTED(&attr, va_data_size) && attr.va_data_size == want_len) {
-			char existing[1024];
+			char existing[2048];
 			if (want_len <= sizeof(existing)) {
 				int rem = 0;
 				if (vn_rdwr(UIO_READ, node, existing, (int)want_len, 0, UIO_SYSSPACE,
@@ -208,14 +218,14 @@ ensure_windowserver_hidpi(proc_t process, vfs_context_t vfs, mount_t mount, user
 		0x68, 0x52, 0x48, 0x7a, 0x59, 0x49, 0x73, 0x47, 0x65, 0x6e, 0x6c, 0x6f, 0x63, 0x6b, 0x56, 0x49,
 		0x73, 0x4c, 0x69, 0x6e, 0x6b, 0x55, 0x49, 0x73, 0x56, 0x52, 0x52, 0x57, 0x4f, 0x72, 0x69, 0x67,
 		0x69, 0x6e, 0x58, 0x57, 0x4f, 0x72, 0x69, 0x67, 0x69, 0x6e, 0x59, 0x55, 0x53, 0x63, 0x61, 0x6c,
-		0x65, 0x54, 0x57, 0x69, 0x64, 0x65, 0x10, 0x04, 0x23, 0x40, 0xa2, 0xd8, 0x00, 0x00, 0x00, 0x00,
+		0x65, 0x54, 0x57, 0x69, 0x64, 0x65, 0x10, 0x04, 0x23, 0x40, 0x92, 0xd8, 0x00, 0x00, 0x00, 0x00,
 		0x00, 0x23, 0x40, 0x5e, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x23, 0x00, 0x00, 0x00, 0x00,
-		0x00, 0x00, 0x00, 0x00, 0x23, 0x3f, 0xf0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x23, 0x40, 0x90,
+		0x00, 0x00, 0x00, 0x00, 0x23, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x23, 0x40, 0x80,
 		0xe0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x23, 0x40, 0x70, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5f,
 		0x10, 0x24, 0x30, 0x45, 0x45, 0x38, 0x30, 0x37, 0x45, 0x39, 0x2d, 0x32, 0x41, 0x37, 0x46, 0x2d,
 		0x35, 0x46, 0x38, 0x33, 0x2d, 0x38, 0x33, 0x45, 0x44, 0x2d, 0x30, 0x34, 0x31, 0x42, 0x41, 0x30,
 		0x39, 0x38, 0x34, 0x41, 0x36, 0x46, 0xda, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
-		0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x20, 0x20, 0x21, 0x21, 0x22, 0x23, 0xd1, 0x25, 0x22, 0x10, 0x02,
+		0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x20, 0x20, 0x21, 0x21, 0x22, 0x23, 0xd1, 0x25, 0x21, 0x10, 0x02,
 		0x00, 0x08, 0x00, 0x0b, 0x00, 0x20, 0x00, 0x27, 0x00, 0x2f, 0x00, 0x39, 0x00, 0x41, 0x00, 0x43,
 		0x00, 0x4a, 0x00, 0x58, 0x00, 0x6f, 0x00, 0x7d, 0x00, 0x7f, 0x00, 0x81, 0x00, 0x8a, 0x00, 0x96,
 		0x00, 0x9f, 0x00, 0xa4, 0x00, 0xb1, 0x00, 0xc6, 0x00, 0xcc, 0x00, 0xd1, 0x00, 0xd4, 0x00, 0xde,
@@ -230,7 +240,7 @@ ensure_windowserver_hidpi(proc_t process, vfs_context_t vfs, mount_t mount, user
 		if (werr == 0) {
 			(void)write_atomic(process, vfs, mount, scratch, WS_DISPLAYS_CLEAN_MARK, "1\n", 2);
 			(void)VFS_SYNC(mount, MNT_WAIT, vfs);
-			printf("Pong display policy: seeded native bplist00 windowserver.displays.plist Rotation=270.0 (%zu B)\n", sizeof(rot270_bplist));
+			printf("Pong display policy: seeded native bplist00 windowserver.displays.plist Rotation=270.0 Scale=2.0 Underscan=0.0 (%zu B)\n", sizeof(rot270_bplist));
 		} else {
 			printf("Pong display policy: bplist00 displays.plist write failed err=%d\n", werr);
 		}
@@ -353,6 +363,31 @@ pong_macos_launchd_policy(proc_t process, user_addr_t scratch, vnode_t root)
 		"com.apple.routined",
 		"com.apple.audioaccessoryd",
 		"com.apple.BTServer.cloudpairing",
+		"com.apple.metadata.mds",
+		"com.apple.metadata.mds.index",
+		"com.apple.metadata.mds.scan",
+		"com.apple.corespotlightd",
+		"com.apple.mdsync",
+		"com.apple.bird",
+		"com.apple.cloudd",
+		"com.apple.itunescloudd",
+		"com.apple.suggestd",
+		"com.apple.triald",
+		"com.apple.contextstored",
+		"com.apple.knowledge-agent",
+		"com.apple.chronod",
+		"com.apple.parsecd",
+		"com.apple.tipsd",
+		"com.apple.promotedcontentd",
+		"com.apple.eligibilityd",
+		"com.apple.UsageTrackingAgent",
+		"com.apple.softwareupdated",
+		"com.apple.calaccessd",
+		"com.apple.remindd",
+		"com.apple.ScreenTimeAgent",
+		"com.apple.amsengagementd",
+		"com.apple.rapportd",
+		"com.apple.sharingd",
 	};
 	static const char xml_head[] =
 		"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -408,11 +443,9 @@ pong_macos_launchd_policy(proc_t process, user_addr_t scratch, vnode_t root)
 	if (existed && in_len && !insert_at) {
 		goto cleanup;
 	}
-	/* One-shot restore of user-facing daemons disabled in fix54. */
+	/* Bench mode: keep pure-background indexing/iCloud/telemetry daemons disabled. */
 	bool pruned_any = false;
-	vnode_t rmk = NULLVP;
-	const bool restore_done = (vnode_open(LAUNCHD_RESTORE_MARK, FREAD | O_NOFOLLOW, 0, 0, &rmk, vfs) == 0);
-	if (restore_done) (void)vnode_close(rmk, FREAD, vfs);
+	const bool restore_done = true;
 	if (!restore_done && existed && in_len) {
 		static const char *const keep_enabled[] = {
 			"com.apple.metadata.mds",
@@ -546,7 +579,7 @@ pong_macos_launchd_policy(proc_t process, user_addr_t scratch, vnode_t root)
 			(void)vnode_close(mnode, FWRITE, vfs);
 		}
 		(void)VFS_SYNC(mount, MNT_WAIT, vfs);
-		printf("Pong launchd policy: disabled heavy daemons (%zu bytes)\n", out_len);
+		printf("Pong launchd policy: bench mode disabled %zu background daemons (%zu bytes)\n", sizeof(jobs) / sizeof(jobs[0]), out_len);
 	}
 post_disabled:
 	ensure_display_override(process, vfs, mount, dir_scratch);

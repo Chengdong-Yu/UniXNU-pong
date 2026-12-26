@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Single-slot completion policy. Port supplies ordered MMIO, invalidate-only
+// Multi-slot completion policy. Port supplies ordered MMIO, invalidate-only
 // descriptor reads, a monotonic deadline and bounded pacing. No resubmission.
 enum class UfsTransferEnd { Completed, Fatal, Timeout };
 struct UfsTransferPoll {
@@ -16,13 +16,11 @@ static UfsTransferEnd pollUfsTransfer(Port &port, UfsTransferPoll &state)
     state.doorbellSeen |= doorbell;
     state.interruptSeen |= port.interrupt();
     if (state.interruptSeen & kUfsFatalStatus) return UfsTransferEnd::Fatal;
-    if (!(doorbell & 1)) {
+    if (!doorbell) {
       state.ocs = port.completedOcs();
-      // A zero doorbell alone does not prove that this command was accepted.
-      // Also allow a completion so fast that software never observes DB=1.
       if (state.ocs != 15) return UfsTransferEnd::Completed;
     }
-    if (state.polls >= 1000000 || port.expired()) return UfsTransferEnd::Timeout;
+    if (port.expired()) return UfsTransferEnd::Timeout;
     port.delay();
   }
 }

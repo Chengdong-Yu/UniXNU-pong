@@ -138,17 +138,18 @@ static void worker(void *,wait_result_t)
         for(auto &d:domains)if(d.live) {
             const unsigned selected=highest(d);
             request(d,selected);
-            IOLog("Pong CPU: CPU%u-%u fixed request %u kHz (LUT%u), hardware limits retained\n",
-                d.first,d.first+d.count-1,d.khz[selected],selected);
+            IOLog("Pong CPU: MAX LOCK CPU%u-%u fixed request %u kHz (LUT%u) L3=%u kHz, hardware limits retained\n",
+                d.first,d.first+d.count-1,d.khz[selected],selected,l3_regs?l3_khz[l3_level]:0);
         }
         for(;;) {
-            IOSleep(500);
+            IOSleep(200);
             if(&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping,__ATOMIC_ACQUIRE))continue;
+            const bool panelOff=(&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off,__ATOMIC_ACQUIRE)!=0);
             live=0;
-            setL3(l3_level);
+            setL3(panelOff?0u:l3_level);
             for(auto &d:domains)if(d.live) {
                 if(!(d.regs[0]&1)){d.live=false;continue;}
-                request(d,highest(d));++live;
+                request(d,panelOff?lowest(d):highest(d));++live;
             }
             if(!live)stop();
         }

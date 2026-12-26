@@ -182,12 +182,12 @@ class NativeHidInput : public IOHIDDevice {
             // Send a complete active set followed by explicit vanished-ID
             // lifts. Tracking uses sensor IDs, never packed array positions.
             for(unsigned id=0;id<10;++id)if(frame.active&(1u<<id)) {
-                auto *finger=bytes+1+6*slot++;const unsigned x=frame.x[id]/2,y=frame.y[id]/2;
+                auto *finger=bytes+1+6*slot++;const unsigned x=(uint32_t(frame.x[id])*32767u+32767u)/65535u,y=(uint32_t(frame.y[id])*32767u+32767u)/65535u;
                 finger[0]=3;finger[1]=uint8_t(id);finger[2]=uint8_t(x);finger[3]=uint8_t(x>>8);
                 finger[4]=uint8_t(y);finger[5]=uint8_t(y>>8);
             }
             for(unsigned id=0;id<10&&slot<10;++id)if((self->previous&~frame.active)&(1u<<id)) {
-                auto *finger=bytes+1+6*slot++;const unsigned x=self->previousX[id]/2,y=self->previousY[id]/2;
+                auto *finger=bytes+1+6*slot++;const unsigned x=(uint32_t(self->previousX[id])*32767u+32767u)/65535u,y=(uint32_t(self->previousY[id])*32767u+32767u)/65535u;
                 finger[0]=2;finger[1]=uint8_t(id);finger[2]=uint8_t(x);finger[3]=uint8_t(x>>8);
                 finger[4]=uint8_t(y);finger[5]=uint8_t(y>>8);
             }

@@ -19,6 +19,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
 extern bool pong_macos_display_landscape(void);
+extern bool pong_macos_dpu_viewport(uint32_t *dx, uint32_t *dy, uint32_t *dw, uint32_t *dh) __attribute__((weak_import));
 
 static vm_offset_t tlmm, gcc, se, cmd_db;
 static uint64_t tlmm_phys, gcc_phys, se_phys, rsc_phys, cmd_db_phys;
@@ -262,20 +263,38 @@ rcg_rate(uint32_t cfg, uint32_t m, uint32_t not_n_minus_m)
 	return (uint32_t)hz;
 }
 
+static inline bool
+cbcr_ready(uint32_t value)
+{
+	/* SM8475 QUP0 S_AHB uses HW_CTL (bit 1): CLK_OFF stays 1 while idle and wakes automatically on AHB access. */
+	return !(value & CLOCK_OFF) || (value & 2u);
+}
+
 static bool
 clocks_on(void)
 {
+	se_source_hz = 0;
+	se_clock_select = 0;
 	wr(GCC_VOTE, rd(GCC_VOTE) | VOTE_QUP0_CORE_2X | VOTE_QUP0_CORE | VOTE_QUP0_M_AHB | VOTE_QUP0_S_AHB);
 	if (rd(GCC_QUP0_SE4_DFSR) & 1) {
-		/* preset rates: the lowest that is at least 4 MHz */
+		/* Prefer the lowest preset >= 9.6 MHz (matches 9.6 MHz SPI within Berlin-D 20 MHz limit), else highest >= 4 MHz. */
+		uint32_t fb_hz = 0, fb_level = 0;
 		for (uint32_t level = 0; level < 8; level++) {
 			uint32_t hz = rcg_rate(rd(GCC_QUP0_SE4_PERF_CFG(level)), rd(GCC_QUP0_SE4_PERF_M(level)),
 			    rd(GCC_QUP0_SE4_PERF_N(level)));
 
-			if (hz >= 4000000 && (se_source_hz == 0 || hz < se_source_hz)) {
+			if (hz >= 9600000 && (se_source_hz == 0 || hz < se_source_hz)) {
 				se_source_hz = hz;
 				se_clock_select = level;
 			}
+			if (hz >= 4000000 && hz > fb_hz) {
+				fb_hz = hz;
+				fb_level = level;
+			}
+		}
+		if (se_source_hz == 0) {
+			se_source_hz = fb_hz;
+			se_clock_select = fb_level;
 		}
 		if (se_source_hz == 0) {
 			printf("goodix: no usable preset clock rate\n");
@@ -297,7 +316,9 @@ clocks_on(void)
 	}
 	wr(GCC_VOTE, rd(GCC_VOTE) | VOTE_QUP0_SE4);
 	for (int i = 0; i < 1000; i++) {
-		if (!((rd(GCC_QUP0_M_AHB_CBCR) | rd(GCC_QUP0_S_AHB_CBCR) | rd(GCC_QUP0_SE4_CBCR)) & CLOCK_OFF)) {
+		if (cbcr_ready(rd(GCC_QUP0_M_AHB_CBCR)) &&
+		    cbcr_ready(rd(GCC_QUP0_S_AHB_CBCR)) &&
+		    cbcr_ready(rd(GCC_QUP0_SE4_CBCR))) {
 			return true;
 		}
 		sleep_us(10);
@@ -724,8 +745,20 @@ goodix_report(const uint8_t *touches, uint32_t count)
 		seen.touches++;
 		seen.last_x = x;
 		seen.last_y = y;
-		x = x >= max_x ? 65535 : x * 65535 / max_x;
-		y = y >= max_y ? 65535 : y * 65535 / max_y;
+		const uint32_t span_x = max_x > 1 ? max_x - 1 : 1;
+		const uint32_t span_y = max_y > 1 ? max_y - 1 : 1;
+		if (x > span_x) x = span_x;
+		if (y > span_y) y = span_y;
+		uint32_t vdx = 0, vdy = 0, vdw = 0, vdh = 0;
+		if (pong_macos_dpu_viewport && pong_macos_dpu_viewport(&vdx, &vdy, &vdw, &vdh)) {
+			/* Inverse of PongMacDpu normalizeViewportGeom(): map physical edge-to-edge touch into WindowServer's active dst rect. */
+			x = vdx + (x * (vdw > 1 ? vdw - 1 : 1) + span_x / 2) / span_x;
+			y = vdy + (y * (vdh > 1 ? vdh - 1 : 1) + span_y / 2) / span_y;
+			if (x > span_x) x = span_x;
+			if (y > span_y) y = span_y;
+		}
+		x = (x * 65535u + span_x / 2) / span_x;
+		y = (y * 65535u + span_y / 2) / span_y;
 		if (flip & 1) {
 			x = 65535 - x;
 		}
@@ -758,7 +791,7 @@ goodix_report(const uint8_t *touches, uint32_t count)
 }
 
 /* Read the report if there is one, and tell the chip it has been read. */
-static void
+static bool
 goodix_poll(void)
 {
 	static uint8_t report[8 + 8 * GOODIX_MAX_TOUCHES + 2];
@@ -771,13 +804,13 @@ goodix_poll(void)
     touch_frame_time=irq_stamp?irq_stamp:mach_absolute_time();
 	seen.polls++;
 	if (!goodix_read(touch_address, report, first) || report[0] == 0) {
-		return;
+		return false;
 	}
 	seen.reports++;
 	count = report[2] & 0xf;
 	if ((report[0] & GOODIX_STATUS_TOUCH) && count > 2 && count <= GOODIX_MAX_TOUCHES &&
 	    !goodix_read(touch_address + 8, report + 8, 8 * count + 2)) {
-		return;
+		return false;
 	}
 	goodix_write(touch_address, &zero, 1);
 	if (!goodix_checksum_ok(report, 8)) {
@@ -786,30 +819,32 @@ goodix_poll(void)
 			printf("goodix: bad report header: %02x %02x %02x %02x %02x %02x %02x %02x\n", report[0], report[1],
 			    report[2], report[3], report[4], report[5], report[6], report[7]);
 		}
-		return;
+		return false;
 	}
 	if (report[0] & GOODIX_STATUS_REQUEST) {
 		if ((report[2] & 0xf) == GOODIX_REQUEST_RESET || report[2] == GOODIX_REQUEST_RESET) {
 			printf("goodix: the chip asks to be reset\n");
 			touch_reset();
 		}
-		return;
+		return true;
 	}
 	if (!(report[0] & GOODIX_STATUS_TOUCH)) {
-		return;
+		return true;
 	}
 	if (count > GOODIX_MAX_TOUCHES || (count && !goodix_checksum_ok(report + 8, count * 8 + 2))) {
 		seen.bad++;
 		if (bad++ < 8) {
 			printf("goodix: bad report (%u touches)\n", count);
 		}
-		return;
+		return false;
 	}
 	goodix_report(report + 8, count);
     uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-touch_frame_time,&ns);
     const uint64_t us=ns/1000;touch_latency_total+=us;if(us>touch_latency_max)touch_latency_max=us;
-    if(!(++touch_latency_count&255u))printf("Pong touch latency: reports=%u irq=%u spurious=%u read_mean_us=%llu read_max_us=%llu IRQ=%u\n",
+    ++touch_latency_count;
+    if(touch_latency_count==32u || !(touch_latency_count&255u))printf("Pong touch latency: reports=%u irq=%u spurious=%u read_mean_us=%llu read_max_us=%llu IRQ=%u\n",
         touch_latency_count,touch_irqs,touch_spurious,touch_latency_total/touch_latency_count,touch_latency_max,touch_irq_armed);
+    return true;
 }
 
 
@@ -820,16 +855,34 @@ bring_up(void)
     gpio_output(PIN_RESET,true,PULL_UP,6);
     gpio_configure(PIN_INT,0,PULL_UP,6,false);
     if (clocks_on()) {
-        const char *problem=geni_spi_init(4000000);
-        if (!problem) {
-            gpio_configure(PIN_MISO,1,PULL_NONE,6,false);
-            gpio_configure(PIN_MOSI,1,PULL_NONE,6,false);
-            gpio_configure(PIN_CLK,1,PULL_NONE,6,false);
-            gpio_configure(PIN_CS,1,PULL_NONE,6,false);
-            spi_transfer=geni_transfer;
-            if (goodix_probe(false)) return true;
-            if (io_supply_on()) { touch_reset();if (goodix_probe(true)) return true; }
-        } else printf("Pong touch: GENI unavailable: %s; use GPIO SPI\n",problem);
+        const uint32_t speeds[] = { 9600000, 4000000 };
+        bool supply_tried = false;
+        for (unsigned s = 0; s < 2; ++s) {
+            const char *problem = geni_spi_init(speeds[s]);
+            if (problem) {
+                printf("Pong touch: GENI unavailable: %s; use GPIO SPI\n", problem);
+                break;
+            }
+            gpio_configure(PIN_MISO, 1, PULL_NONE, 6, false);
+            gpio_configure(PIN_MOSI, 1, PULL_NONE, 6, false);
+            gpio_configure(PIN_CLK, 1, PULL_NONE, 6, false);
+            gpio_configure(PIN_CS, 1, PULL_NONE, 6, false);
+            spi_transfer = geni_transfer;
+            const uint32_t div = (se_source_hz + speeds[s] - 1) / speeds[s];
+            const uint32_t actual_hz = div ? se_source_hz / div : se_source_hz;
+            if (goodix_probe(false)) {
+                printf("Pong touch: GENI HW SPI active %u Hz (src=%u div=%u lvl=%u)\n", actual_hz, se_source_hz, div, se_clock_select);
+                return true;
+            }
+            if (!supply_tried && io_supply_on()) {
+                supply_tried = true;
+                touch_reset();
+                if (goodix_probe(true)) {
+                    printf("Pong touch: GENI HW SPI active %u Hz (src=%u div=%u lvl=%u, post-reset)\n", actual_hz, se_source_hz, div, se_clock_select);
+                    return true;
+                }
+            }
+        }
     }
     /* Only the two known data pins can exchange direction; no arbitrary scan. */
     spi_transfer=bitbang_transfer;
@@ -873,8 +926,20 @@ touch_thread(__unused void *parameter, __unused wait_result_t result)
     printf("Pong touch: IRQ240 GPIO21 falling-edge=%u; bounded polling fallback retained\n",touch_irq_armed);
     unsigned idle=0;
     for (;;) {
-        if (__atomic_load_n(&touch_pending,__ATOMIC_ACQUIRE)||!gpio_get(PIN_INT)||++idle>=10) {idle=0;goodix_poll();}
-        touch_wait(touch_irq_armed?8:2);
+        const bool pending = __atomic_exchange_n(&touch_pending, 0, __ATOMIC_ACQ_REL) != 0;
+        if (pending || !gpio_get(PIN_INT)) {
+            idle = 0;
+            for (unsigned burst = 0; burst < 4; ++burst) {
+                if (!goodix_poll()) break;
+                if (!__atomic_exchange_n(&touch_pending, 0, __ATOMIC_ACQ_REL) && gpio_get(PIN_INT)) break;
+            }
+        } else if (++idle >= 10) {
+            idle = 0;
+            (void)goodix_poll();
+        }
+        if (!__atomic_load_n(&touch_pending, __ATOMIC_ACQUIRE) && gpio_get(PIN_INT)) {
+            touch_wait(touch_irq_armed ? 8 : 2);
+        }
     }
 }
 

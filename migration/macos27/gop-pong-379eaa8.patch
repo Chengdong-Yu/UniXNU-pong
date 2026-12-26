@@ -1,5 +1,5 @@
 diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
-index 522e5ba..4eb30b7 100644
+index 522e5ba..27356eb 100644
 --- a/NativeLegacyDisplay.cpp
 +++ b/NativeLegacyDisplay.cpp
 @@ -1,3 +1,5 @@
@@ -130,7 +130,7 @@ index 522e5ba..4eb30b7 100644
 +                for(uint32_t y=0;y<rows;++y)
 +                    memcpy(out+(startY+y)*Width+startX,block[y],columns*sizeof(uint32_t));
 +            }
-+        }
+         }
 +        return true;
 +    }
 +    for(uint32_t startY=0;startY<Height;startY+=tile) {
@@ -147,7 +147,7 @@ index 522e5ba..4eb30b7 100644
 +                }
 +                for(uint32_t y=0;y<rows;++y)strip[y*Width+startX+x]=convert(row[y]);
 +            }
-         }
++        }
 +        memcpy(out+startY*Width,strip,size_t(rows)*Width*sizeof(uint32_t));
      }
      return true;
@@ -302,8 +302,7 @@ index 522e5ba..4eb30b7 100644
 +            OSSafeReleaseNULL(latchTimer);
 +            IOLog("Pong DPU ML FAIL: latchTimer unavailable (no single-layer fallback)\n");
 +            return;
-         }
--        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());
++        }
 +        if(pong_macos_dpu_multilayer_active()) {
 +            IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);
 +            mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
@@ -315,7 +314,8 @@ index 522e5ba..4eb30b7 100644
 +                return;
 +            }
 +            mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());
-+        }
+         }
+-        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());
 +        pong_macos_dpu_set_complete_hook(&NativeLegacyDisplay::dpuIrqWake,this);
          const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
          if(ops) {
@@ -614,7 +614,68 @@ index 522e5ba..4eb30b7 100644
                  OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
              }
              __asm__ volatile("dsb sy" ::: "memory");
-@@ -3802,6 +4073,18 @@ public:
+@@ -3380,7 +3651,7 @@ public:
+         IOMobileFramebufferLegacy::completeCurrentSwap();
+         pendingSwapTime=0;
+         pendingSwapAbsTime=0;
+-        if(ml && validatedCount()>8u)mlPruneStaleValidated();
++        if(ml)mlPruneStaleValidated();
+         native_legacy_retirement_observed(this);
+         return true;
+     }
+@@ -3461,6 +3732,51 @@ public:
+     }
+ #endif
+ #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
++    void cancelSwapRequest(OriginalLegacySwapRequest *request,void *queue,uint32_t reason) override {
++        static uint32_t sCancelLog;
++        const long qoff=queue?long(reinterpret_cast<const uint8_t *>(queue)-reinterpret_cast<const uint8_t *>(this)):-1;
++        const bool isLatch=(request && request==latchRequest);
++        const bool queued=(request && mlIsQueuedSwap(request));
++        const bool isFence=(request && request==fenceFor);
++        const bool isStaged=(request && request==stagedRequest);
++        const bool inVal=(request && isValidated(request));
++        uint32_t sid=0;
++        uint8_t cprev=0;
++        if(request) {
++            const auto *rb=reinterpret_cast<const uint8_t *>(request);
++            memcpy(&sid,rb+1140,4);
++            cprev=rb[1738];
++        }
++        if(isLatch && qoff==8200 && queued) {
++            if(sCancelLog<32) {
++                IOLog("Pong GOP cancelSwap #%u DEFER: sid=%u reason=%u qoff=%ld isLatch=1 queued=1 isFence=%u isStaged=%u inVal=%u c=%u lr=%p\n",
++                      sCancelLog,sid,reason,qoff,unsigned(isFence),unsigned(isStaged),unsigned(inVal),unsigned(cprev),__builtin_return_address(0));
++            }
++            ++sCancelLog;
++            // Balance the caller's unconditional release() after slot 465 so latchTick() completes and retires it.
++            reinterpret_cast<const OSObject *>(request)->retain();
++            return;
++        }
++        if(sCancelLog<32) {
++            IOLog("Pong GOP cancelSwap #%u: sid=%u reason=%u qoff=%ld isLatch=%u queued=%u isFence=%u isStaged=%u inVal=%u c=%u lr=%p\n",
++                  sCancelLog,sid,reason,qoff,unsigned(isLatch),unsigned(queued),unsigned(isFence),unsigned(isStaged),unsigned(inVal),unsigned(cprev),__builtin_return_address(0));
++        }
++        ++sCancelLog;
++        bool needKick=false;
++        if(isFence) {
++            disarmFenceWatch();
++            if(fenceTimer)fenceTimer->cancelTimeout();
++            fenceFor=nullptr;fenceTarget=0;fenceTarget1=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;
++            if(!latchRequest && !gpuRequest){transferred=false;needKick=true;}
++        }
++        if(isStaged)clearStaged();
++        if(request) {
++            removeValidated(request);
++            if(ml)mlSyncValidatedState();
++        }
++        IOMobileFramebufferLegacy::cancelSwapRequest(request,queue,reason);
++        if(needKick && pendingSwapRequest())kickSwapQueue();
++    }
+     // macOS: the family calls this slot (notify_swap_done_gated) as the current swap completes. Its swap info goes to the clients
+     // that asked for it (swap_info_notify_dispatch_gated, which calls doSwapInfoNotify per request) unless notifications are held,
+     // then the held ones go first. Layout and words as the virtual-machine display fills them: swap ID, then the family's swap time,
+@@ -3802,6 +4118,18 @@ public:
                              else reason=3;
                          }
                      }
@@ -633,7 +694,7 @@ index 522e5ba..4eb30b7 100644
                  }
              }
          }
-@@ -3851,15 +4134,17 @@ public:
+@@ -3851,15 +4179,17 @@ public:
                      IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
                      const uint64_t surfW=native_legacy_surface_width(surface),surfH=native_legacy_surface_height(surface);
                      const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
@@ -656,7 +717,7 @@ index 522e5ba..4eb30b7 100644
                      } else {
                          if(!nativeScanoutFormat(format,planes)) {countFormat(3);native_legacy_formats[4]=format;}
                          native_legacy_surface_rejected(surfW,surfH,format,planes,native_legacy_surface_stride(surface),
-@@ -3941,16 +4226,29 @@ public:
+@@ -3941,16 +4271,29 @@ public:
          bool valid=mapping->getVirtualAddress() && mapping->getPhysicalAddress()==video.v_baseAddr &&
                     mapping->getLength()==video.v_rowBytes*video.v_height;
          if(valid) {
@@ -689,7 +750,7 @@ index 522e5ba..4eb30b7 100644
  #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
                  if(valid && !publishDisplayAttributes(width,height))IOLog("NativeLegacyDisplay: display attributes not published\n");
                  if(valid)publishDisplayContainer(width,height);
-@@ -3985,30 +4283,42 @@ public:
+@@ -3985,30 +4328,42 @@ public:
      // has no timing generator), and the pixel clock from it. The color element is 8-bit RGB SDR with sRGB chromaticities. The
      // physical size comes only from the provider's dot pitch; without one it is left out, as no panel size is known here.
      bool publishDisplayAttributes(uint32_t width,uint32_t height) {
@@ -747,7 +808,7 @@ index 522e5ba..4eb30b7 100644
                 !putString(product,"ProductName","UniXNU Display"))break;
              if(!putPoint(chromaticity,"Red",41943,21627) || !putPoint(chromaticity,"Green",19661,39322) ||
                 !putPoint(chromaticity,"Blue",9830,3932) || !putNumber(white,"Gamma",144179))break;
-@@ -4018,12 +4328,9 @@ public:
+@@ -4018,12 +4373,9 @@ public:
                 !putNumber(attributes,"ContinuousFrequencySupport",3) ||
                 !putNumber(attributes,"NativeFormatHorizontalPixels",width) || !putNumber(attributes,"NativeFormatVerticalPixels",height) ||
                 !putNumber(attributes,"PreciseAspectRatio",((uint64_t)width<<16)/height))break;
@@ -763,7 +824,7 @@ index 522e5ba..4eb30b7 100644
              if(!putString(transport,"Upstream","Other") || !putString(transport,"Downstream","Other"))break;
              if(!putNumber(source,"MaxSrcBufferWidth",16384) || !putNumber(source,"MaxSrcBufferHeight",16384) ||
                 !putNumber(source,"MaxSrcRectWidth",8192) || !putNumber(source,"MaxSrcRectTotal",0) ||
-@@ -4031,12 +4338,29 @@ public:
+@@ -4031,12 +4383,29 @@ public:
              if(!putNumber(scaling,"RGBLayer_MinScaleFraction",4) || !putNumber(scaling,"RGBLayer_MaxScale",4))break;
              done=setProperty("DisplayAttributes",attributes) && setProperty("Transport",transport) && setProperty("ColorElements",colors) &&
                   setProperty("TimingElements",timings) && setProperty("PreferredTimingElements",timings) &&
@@ -795,7 +856,7 @@ index 522e5ba..4eb30b7 100644
          return done;
      }
      // The display's container identifier, as macOS ties a touch screen to its display: WindowServer (WSHIDDisplayEventListener) takes
-@@ -4070,12 +4394,12 @@ public:
+@@ -4070,12 +4439,12 @@ public:
          static const uint8_t header[8]={0x00,0xff,0xff,0xff,0xff,0xff,0xff,0x00};
          memcpy(edid,header,8);
          edid[8]=0x55;edid[9]=0xd8;            // manufacturer "UNX", as the display attributes' ManufacturerID
@@ -812,7 +873,7 @@ index 522e5ba..4eb30b7 100644
          edid[21]=(uint8_t)((widthMm+5)/10>255?255:(widthMm+5)/10);edid[22]=(uint8_t)((heightMm+5)/10>255?255:(heightMm+5)/10);
          edid[23]=120;                          // gamma 2.2
          edid[24]=0x02;                         // RGB 4:4:4; the preferred timing is the native mode
-@@ -4083,8 +4407,10 @@ public:
+@@ -4083,8 +4452,10 @@ public:
          memcpy(edid+25,srgb,10);
          for(unsigned i=38;i<54;++i)edid[i]=0x01;   // no standard timings
          // Detailed timing: the derived reduced-blanking timing of publishDisplayAttributes (blanking 160 x 23, sync 32 x 6, front 48 x 3).
@@ -825,7 +886,7 @@ index 522e5ba..4eb30b7 100644
          uint64_t clock=(uint64_t)(width+hBlank)*(height+vBlank)*hz/10000;if(clock>0xffff)clock=0xffff;
          uint8_t *d=edid+54;
          d[0]=(uint8_t)clock;d[1]=(uint8_t)(clock>>8);
-@@ -4109,40 +4435,41 @@ public:
+@@ -4109,40 +4480,41 @@ public:
          // (WSHIDDisplayEventListener::handle_digitizer_added; macOS run41: "no usable displayUUID property; treating as no digitizer
          // added"), so the framebuffer gives the one the touch device publishes: the container UUID.
          {
@@ -875,22 +936,22 @@ index 522e5ba..4eb30b7 100644
              display->setName("NativeDisplay");
 -            attached=display->attach(self);
 +            ok=display->attach(this);
++        }
++        if(!ok) {
++            IOLog("Pong display FAIL: native AppleDisplay properties refused\n");
++            OSSafeReleaseNULL(object);
++            return;
          }
 -        IOLog("NativeLegacyDisplay: display object %s (kext %d)\n",attached?"attached":"not attached",(int)loaded);
 -        OSSafeReleaseNULL(object);
 -        self->release();
 -        thread_terminate(current_thread());
-+        if(!ok) {
-+            IOLog("Pong display FAIL: native AppleDisplay properties refused\n");
-+            OSSafeReleaseNULL(object);
-+            return;
-+        }
 +        IOLog("Pong display OK: native AppleDisplay attachment, primary=%u\n",primary);
 +        display->release();
      }
      // Family slots whose IOMobileFramebufferLegacy code answers kIOReturnUnsupported and that macOS's display clients call to bring
      // the display up, implemented as the virtual-machine display does. The mode is the one color and timing element published
-@@ -4151,7 +4478,18 @@ public:
+@@ -4151,7 +4523,18 @@ public:
      // disable Metal GPU cloning and require an AppleM2Scaler device, freezing the built-in screen when mirroring.
      uint32_t colorRemapMode=0;
      IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {
@@ -910,7 +971,7 @@ index 522e5ba..4eb30b7 100644
          uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
          setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",timingID,32);
          return kIOReturnSuccess;
-@@ -4237,5 +4575,12 @@ extern "C" void native_legacy_direct_snapshot(void) {
+@@ -4237,5 +4620,12 @@ extern "C" void native_legacy_direct_snapshot(void) {
      if(NativeLegacyDisplay *d=__atomic_load_n(&gDirectDisplay,__ATOMIC_ACQUIRE))d->snapshotLocked();
      IOLockUnlock(lock);
  }
