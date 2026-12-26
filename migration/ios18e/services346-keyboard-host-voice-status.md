@@ -1,9 +1,0 @@
-# Keyboard host coverage and real voice status
-
-The user reproduced345's stuck calling UI and keyboard numeric-switch/latency fault, then returned REC. The native Data read contains no fresh InputUI or kbd crash. CloudGame's20:48 report is a background exit watchdog; old18:12 backboardd/CallServices reports refer to the previously corrected PAC crash and must not be treated as new GPU failure.
-
-345 actually emitted original QMI VOICE Dial20 and received a successful call-ID1 reply plus real AllCallStatus2e indications. Its original native driver reported invalid CallTechnology and ignored indications. Capability/IMS claims alone do not prove a connected call. The physical CallInformation's ID, state, type, direction, mode, multipart and ALS now receive bounded numeric-only decoding at the existing QMI boundary; remote numbers, names and SIP/subscriber data are omitted. Actual wire bytes and delivery are unchanged.
-
-The previous glyph lookup correction was injected into CloudGame only. InputUI owns the system keyboard, so its identical glyph path did not receive the fix. Include InputUI in the scoped original UIKit system-symbol lookup, retain fallback and every native input/keyplane operation. Bounded keyplane begin/end timings distinguish an undelivered touch from a stalled original layout transition, without logging input text. Private functional thread capture now includes InputUI and kbd.
-
-The source kernel compiles. Matching fresh map/closure resolves27components and zero unresolved targets. Native bootstrap, exact UIKit adapter and bounded sampler compile. The working344 GPU bundle and345 call adapter remain installed. Device numeric mode and call-state interpretation remain pending; no fake call or key event is reported as success. No full-system backup, comparison, benchmark or test suite was used.

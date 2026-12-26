@@ -1,7 +1,0 @@
-# 原生22G100基带启动的下一步结果
-
-230实际查询已通过Sahara寄存器阶段，原生ABM新错误为`output did not return done`。精确native libBasebandManager UUID e44dc2b916ae399199071641356834a5中的BootControllerLegacy::bootModem调用BBUpdaterExecCommand(performBootup)，随后读取真实输出的done键；旧错误来自BBUpdater98，当前错误来自这个后续返回值检查，不能通过修改检查结果假装完成。
-
-加入仅限22G100 CommCenter的BBUpdaterExecCommand有界观察，保留原调用、输出和CFError，最多16次、文件16KiB；只写协议状态白名单、有限字典键名、结果/错误码，不写IMEI、SIM、证书或任意输出字符串。独立dylib只注入CommCenter，不把BBUpdater依赖带入USB/Settings或早期init。继承230真实寄存器修复、229USB/QUP所有权修复。
-
-本版继续使用230源内核及匹配原生映射；仅更新本机用户态库和init，系统更新仍为新REC源上的changed bands。移动数据仍需ABM实际完成、真实QMUX/QMI、SIM/NAS以及IPA5.1/GSI数据通路。
