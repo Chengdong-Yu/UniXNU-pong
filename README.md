@@ -21,12 +21,6 @@ Nothing Phone (2)（Pong / SM8475）的UniXNU macOS 27.3构建
 | Glyph | 正在用Rust重写勿扰... |
 | 基带 / 蜂窝数据 | 正在用Rust重写勿扰... |
 
-## 驱动仓库
-
-`drivers/` 下每个板级驱动都是独立仓库的 submodule。路径名保持不变，构建脚本与驱动之间的相对 `#include` 不必改。
-
-跨驱动头文件 `drivers/PongProbe.h` 仍留在本仓库。克隆时请加 `--recurse-submodules`，或之后执行 `git submodule update --init --recursive`。
-
 ## 构建
 
 我猜你不想看溜溜梅写的教程，把仓库扔给你的LLM然后告诉他去看UniXNU Linux构建链或者用macOS Xcode给你编译出来可用的macOS镜像+内核启动镜像，告诉他所需的固件等从手机上面拉取就行
