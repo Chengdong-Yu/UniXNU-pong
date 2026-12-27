@@ -12,7 +12,7 @@ enum : uint32_t {
   kPrdtOffset = 1024,
   kDataOffset = 8192,
   kDataMax = 262144,
-  kSlots = 8,
+  kSlots = 16,
   kUcdStride = 2048,
   kExtraUcdOffset = kDataOffset + kDataMax,
   kExtraDataOffset = (kExtraUcdOffset + (kSlots - 1) * kUcdStride + 4095) & ~4095U,

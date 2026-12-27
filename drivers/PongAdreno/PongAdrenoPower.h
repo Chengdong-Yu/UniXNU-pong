@@ -21,6 +21,8 @@ enum {PongAdrenoPowerLevelCount=13,PongAdrenoBandwidthCount=12,
  */
 extern const PongPowerLevel PongAdrenoPowerLevels[PongAdrenoPowerLevelCount];
 extern const uint32_t PongAdrenoDdrBandwidth[PongAdrenoBandwidthCount];
+extern uint32_t PongAdrenoOcMHz;
+extern uint32_t PongAdrenoUseMaxCorner;
 typedef struct {
     /* Exact modern vendor wire payloads, excluding the HFI message header.
      * PERF has 16 GX entries of (ARC vote,CX index,kHz) and four CX entries.

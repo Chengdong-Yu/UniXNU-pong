@@ -403,7 +403,11 @@ static void run(void *,wait_result_t)
 #endif
     PE_parse_boot_argn("pong_gpu_pwrlevel",&power_level,sizeof power_level);
     unsigned lock_max=0;PE_parse_boot_argn("pong_gpu_lock_max",&lock_max,sizeof lock_max);
-    if(lock_max)power_level=0; // actual Pong DT900MHz and matching maximum BW
+    unsigned oc_mhz=0;PE_parse_boot_argn("pong_gpu_oc_mhz",&oc_mhz,sizeof oc_mhz);
+    unsigned max_corner=0;PE_parse_boot_argn("pong_gpu_max_corner",&max_corner,sizeof max_corner);
+    if(oc_mhz && oc_mhz>=900 && oc_mhz<=1050)PongAdrenoOcMHz=oc_mhz;
+    PongAdrenoUseMaxCorner=max_corner?1u:0u;
+    if(lock_max)power_level=0; // actual Pong DT900MHz (or pong_gpu_oc_mhz) and matching maximum BW
     if(power_level>=PongAdrenoPowerLevelCount){record("SKIP invalid GPU power level",power_level);return;}
     record("startup requested; no accelerator published",0);
     if(!map(gcc,0x100000,0x1f4200)||!map(rsc,0x17a20000,0x10000)||!map(db,0x80860000,0x20000))
@@ -451,8 +455,8 @@ static void run(void *,wait_result_t)
     record("GMU frequency/bandwidth request acknowledged",0,
         PongAdrenoPowerLevels[power_level].hz,PongAdrenoPowerLevels[power_level].bus);
     IOLog("[gpu clock] lock_max=%u request_hz=%u level=%u DDR=%u HFI=acknowledged OOB=held\n",lock_max,
-        power_level<PongAdrenoPowerLevelCount?PongAdrenoPowerLevels[power_level].hz:0,power_level,
-        power_level<PongAdrenoPowerLevelCount?PongAdrenoPowerLevels[power_level].bus:0);
+        (power_level==0 && PongAdrenoOcMHz)?PongAdrenoOcMHz*1000000u:(power_level<PongAdrenoPowerLevelCount?PongAdrenoPowerLevels[power_level].hz:0),
+        power_level,power_level<PongAdrenoPowerLevelCount?PongAdrenoPowerLevels[power_level].bus:0);
     auto cp_status=PongAdrenoCpStart(&gmu);
     record("CP/user-client startup",cp_status,gr.core_version,gr.hfi_version);
     if(!cp_status && !lock_max)PongGpuDcvs::start(&gmu,inputs,power_level);

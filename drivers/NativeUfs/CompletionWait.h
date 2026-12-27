@@ -26,7 +26,7 @@ static inline UfsWaitStep ufsWaitStep (uint32_t mode, bool interruptMode, bool c
 // Adaptive spin cutoff (migrated from caihong v110): under deep queue depth (>= 6 concurrent
 // UFS slots busy), drop spin budget to 0 so waiting threads block immediately on the completion
 // IRQ instead of burning CPU cycles and starving other cores, while keeping QD=1 polling fast.
-static constexpr uint32_t kUfsAdaptiveSpinBusySlots = 6;
+static constexpr uint32_t kUfsAdaptiveSpinBusySlots = 12;
 static inline uint64_t ufsAdaptiveSpinTicks (uint64_t baseSpinTicks, uint32_t busySlots)
 {
   return busySlots >= kUfsAdaptiveSpinBusySlots ? 0ULL : baseSpinTicks;

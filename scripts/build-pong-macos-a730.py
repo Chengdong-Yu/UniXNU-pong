@@ -77,7 +77,7 @@ def main():
         record = recipes[path.suffix]
         output = out/(path.stem+'.o')
         cmd = helper.compile_command(record, path, output, includes, [
-            '-DXNU_PONG_NATIVE_PAC=1', '-O2', '-Wno-missing-designated-field-initializers'])
+            '-DXNU_PONG_NATIVE_PAC=1', '-O3', '-Wno-missing-designated-field-initializers'])
         if subprocess.run(cmd, cwd=record['directory']).returncode:
             raise SystemExit(f'Could not compile {path.name}')
         target.check_object(output.read_bytes(), path.name)

@@ -60,7 +60,7 @@ static void worker(void *,wait_result_t) {
     }
     uint64_t lastBusy=0;
     if(!busyTicks(lastBusy)){IOLog("Pong GPU DCVS: SKIP counter read failed\n");stop();}
-    unsigned span=2,boostMs=2000,floorPct=35,activePct=90,idleMs=350;
+    unsigned span=1,boostMs=150,floorPct=20,activePct=100,idleMs=100;
     PE_parse_boot_argn("pong_gpu_dcvs_span",&span,sizeof span);
     PE_parse_boot_argn("pong_gpu_boost_ms",&boostMs,sizeof boostMs);
     PE_parse_boot_argn("pong_gpu_floor_pct",&floorPct,sizeof floorPct);
@@ -140,7 +140,7 @@ static void worker(void *,wait_result_t) {
                 IOLog("Pong GPU DCVS: real vote failed status=%u firmware=%u pending=%u; controller stopped, resources retained\n",
                       unsigned(status),result.firmware_error,device->hfi.pending_header);stop();
             }
-            if (votes < 12) {
+            if (votes < 8) {
                 ++votes;
                 IOLog("Pong GPU DCVS: %u->%u MHz DDR=%u busy=%llu%% pending=%u\n",
                       levels[current].mhz, levels[wanted].mhz, levels[wanted].bus,
@@ -157,7 +157,7 @@ static void start(PongGpuGmuDevice *gmu,const PongPowerInputs &inputs,unsigned i
     for(unsigned p=PongAdrenoPowerLevelCount;p-->0;) {
         PongPowerTables tables{};
         if(PongAdrenoBuildPowerTables(&inputs,p,&tables)!=PongPowerSuccess)continue;
-        const uint32_t mhz=PongAdrenoPowerLevels[p].hz/1000000;
+        const uint32_t mhz=(p==0 && PongAdrenoOcMHz)?PongAdrenoOcMHz:PongAdrenoPowerLevels[p].hz/1000000;
         if(!mhz || (count && mhz<=levels[count-1].mhz)){IOLog("Pong GPU DCVS: SKIP nonascending native OPPs\n");return;}
         levels[count++]={mhz,tables.gpu_index,tables.bus_index};
     }

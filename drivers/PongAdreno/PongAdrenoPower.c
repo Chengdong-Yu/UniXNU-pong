@@ -5,6 +5,8 @@
  */
 #include "PongAdrenoPower.h"
 #include "PongAdrenoPowerProfile.h"
+uint32_t PongAdrenoOcMHz = 0;
+uint32_t PongAdrenoUseMaxCorner = 0;
 static uint16_t le16(const uint8_t *p)
 {return (uint16_t)((uint16_t)p[0]|(uint16_t)p[1]<<8);}
 static uint32_t le32(const uint8_t *p)
@@ -117,14 +119,29 @@ PongPowerStatus PongAdrenoBuildPowerTables(const PongPowerInputs *in,unsigned po
         if (all[i]->address==all[j]->address) return PongPowerCorrupt;
     PongPowerTables table={0};
     table.performance[0]=14;table.performance[1]=3;
+    uint32_t gfxMaxCorner=0,cxMaxCorner=0;
+    for (unsigned k=1;k<gn;k++) {uint32_t c=le16(in->gfx.aux+2*k);if(c>gfxMaxCorner)gfxMaxCorner=c;}
+    for (unsigned k=1;k<cn;k++) {uint32_t c=le16(in->cx.aux+2*k);if(c>cxMaxCorner)cxMaxCorner=c;}
     for (unsigned i=0;i<14;i++) {
         uint32_t level=i?PongAdrenoPowerLevels[13-i].level:0,v,cx;
+        uint32_t cx_req=i?PongAdrenoPowerLevels[13-i].cx_level:0;
+        uint32_t khz=i?PongAdrenoPowerLevels[13-i].hz/1000:0;
+        if (i==13) {
+            if (PongAdrenoUseMaxCorner) {
+                if (gfxMaxCorner>level) level=gfxMaxCorner;
+                if (cxMaxCorner>cx_req) cx_req=cxMaxCorner;
+            }
+            if (PongAdrenoOcMHz>=900 && PongAdrenoOcMHz<=1050) khz=PongAdrenoOcMHz*1000u;
+        }
         unsigned ci;
         if (vote(&in->gfx,gn,&in->mx,mn,level,&v) ||
-            index_for(&in->cx,cn,i?PongAdrenoPowerLevels[13-i].cx_level:0,&ci)) return PongPowerRailRange;
+            index_for(&in->cx,cn,cx_req,&ci)) return PongPowerRailRange;
+        if (i==13 && PongAdrenoUseMaxCorner && mn>1) {
+            v=(v&0xffff00ffu)|((mn-1u)<<8); /* lift MX to max fused command-db corner */
+        }
         cx=ci;
         table.performance[2+3*i]=v;table.performance[3+3*i]=cx;
-        table.performance[4+3*i]=i?PongAdrenoPowerLevels[13-i].hz/1000:0;
+        table.performance[4+3*i]=khz;
     }
     /* No qcom,gmu-freq-table override exists in captured Pong DT: these are
      * the matching vendor's explicit 200/500MHz LOW_SVS/SVS source policy.
