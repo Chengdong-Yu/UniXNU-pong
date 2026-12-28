@@ -81,7 +81,7 @@ static bool prepare(Domain &d,unsigned index)
         const unsigned src=row>>30,cores=(row>>16)&15;
         const unsigned khz=src?(row&255)*19200u:300000u;
         if(i && khz==previous)break;
-        if(khz<300000 || khz>3300000 || (i && khz<previous))return false;
+        if(khz<300000 || khz>3600000 || (i && khz<previous))return false;
         previous=khz;
         const bool boostRow = (allowBoost && index == 2u && cores == 1u);
         if((cores==4 && khz<=d.cap_khz) || boostRow)d.khz[i]=khz;
@@ -138,11 +138,14 @@ static void worker(void *,wait_result_t)
         for(auto &d:domains)if(d.live) {
             const unsigned selected=highest(d);
             request(d,selected);
+        }
+        for(auto &d:domains)if(d.live) {
+            const unsigned selected=highest(d);
             IOLog("Pong CPU: MAX LOCK CPU%u-%u fixed request %u kHz (LUT%u) L3=%u kHz, hardware limits retained\n",
                 d.first,d.first+d.count-1,d.khz[selected],selected,l3_regs?l3_khz[l3_level]:0);
         }
         for(;;) {
-            IOSleep(200);
+            IOSleep(500);
             if(&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping,__ATOMIC_ACQUIRE))continue;
             const bool panelOff=(&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off,__ATOMIC_ACQUIRE)!=0);
             live=0;
@@ -157,7 +160,9 @@ static void worker(void *,wait_result_t)
     uint64_t idle[8];for(unsigned c=0;c<8;++c)idle[c]=pong_cpu_idle_mach(c);
     uint64_t stamp=mach_absolute_time();
     uint64_t boostSpan=0,frameSpan=0,boostEnd=0,frameEnd=0;
-    unsigned boostMs=2000,frameMs=600,framePct=95,hispeedPm=350;
+    const bool benchMode=(mode==3);
+    unsigned boostMs=benchMode?100u:2000u,frameMs=benchMode?80u:600u,framePct=benchMode?30u:95u,hispeedPm=benchMode?180u:350u;
+    unsigned d1CapKhz=0;PE_parse_boot_argn("pong_d1_cap_khz",&d1CapKhz,sizeof d1CapKhz);
     PE_parse_boot_argn("pong_cpu_boost_ms",&boostMs,sizeof boostMs);
     PE_parse_boot_argn("pong_cpu_frame_ms",&frameMs,sizeof frameMs);
     PE_parse_boot_argn("pong_cpu_frame_pct",&framePct,sizeof framePct);
@@ -170,9 +175,9 @@ static void worker(void *,wait_result_t)
     uint32_t submits=pong_gpu_submission_count?pong_gpu_submission_count():0,recent=0;
     unsigned logs=0;
     bool wasSleeping=false,wasActive=true;
-    IOLog("Pong CPU: ultra-aggressive dynamic 4/8ms touch=%ums frame=%ums/%u%% hispeed=%u/1000; topology 4+3+1 native LUTs\n",
-          boostMs,frameMs,framePct,hispeedPm);
-    for(auto &d:domains)if(d.live)request(d,highest(d));
+    IOLog("Pong CPU: mode=%u dynamic 4/8ms touch=%ums frame=%ums/%u%% hispeed=%u/1000 d1cap=%u; topology 4+3+1 native LUTs\n",
+          mode,boostMs,frameMs,framePct,hispeedPm,d1CapKhz);
+    for(auto &d:domains)if(d.live)request(d,benchMode?lowest(d):highest(d));
     for(;;) {
         IOSleep(wasActive?4:8);
         if(&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping,__ATOMIC_ACQUIRE)) {
@@ -222,18 +227,35 @@ static void worker(void *,wait_result_t)
             if(current>=d.levels){d.live=false;continue;}
             unsigned freq=d.khz[current];if(!freq)freq=d.cap_khz;
             const unsigned top=highest(d);if(top>=40)continue;
-            uint64_t requested=load>=hispeedPm?d.khz[top]:uint64_t(freq)*load*160/100000;
-            if(inFrame) {
-                const uint64_t floor=uint64_t(d.khz[top])*framePct/100;
-                if(requested<floor)requested=floor;
-            }
-            if(d.first && !panelOff) {
-                d.quiet=load<80?(d.quiet<8?d.quiet+1:8):0;
-                const uint64_t floor=inBoost?d.khz[top]:d.quiet<8?d.khz[top]*3/4:0;
-                if(requested<floor)requested=floor;
+            uint64_t requested=0;
+            if(benchMode) {
+                const unsigned hi=(di==0?220u:(di==1?250u:150u));
+                const unsigned lo=(di==0?120u:(di==1?180u:80u));
+                if(load>=hi) {
+                    requested=d.khz[top];d.quiet=0;
+                } else if(load<lo) {
+                    d.quiet=d.quiet<8?d.quiet+1:8;
+                    requested=(di==2 && inBoost)?d.khz[top]:0;
+                } else {
+                    d.quiet=0;
+                    requested=uint64_t(d.khz[top])*load/hi;
+                }
+                if(di==1 && d1CapKhz && requested>d1CapKhz)requested=d1CapKhz;
+            } else {
+                requested=load>=hispeedPm?d.khz[top]:uint64_t(freq)*load*160/100000;
+                if(inFrame) {
+                    const uint64_t floor=uint64_t(d.khz[top])*framePct/100;
+                    if(requested<floor)requested=floor;
+                }
+                if(d.first && !panelOff) {
+                    d.quiet=load<80?(d.quiet<8?d.quiet+1:8):0;
+                    const uint64_t floor=inBoost?d.khz[top]:d.quiet<8?d.khz[top]*3/4:0;
+                    if(requested<floor)requested=floor;
+                }
             }
             unsigned cap=d.cap_khz;
-            if(d.regs[0x30c/4]&4) {
+            if(benchMode && di==1 && d1CapKhz && d1CapKhz<cap)cap=d1CapKhz;
+            if(!benchMode && (d.regs[0x30c/4]&4)) {
                 const unsigned hardware=(d.regs[0x20/4]&255)*19200u;
                 if(hardware && hardware<cap)cap=hardware;
             }
@@ -245,7 +267,8 @@ static void worker(void *,wait_result_t)
             if(panelOff)selected=lowest(d);
             if(selected==40){d.down=0;continue;}
             if(selected==current){d.down=0;request(d,selected);continue;}
-            if(d.khz[selected]<freq && ++d.down<(inBoost?10u:6u))continue;
+            const unsigned downWait=benchMode?(di==2?3u:2u):(inBoost?10u:6u);
+            if(d.khz[selected]<freq && ++d.down<downWait)continue;
             d.down=0;
             if(logs<10) {
                 ++logs;
@@ -257,8 +280,8 @@ static void worker(void *,wait_result_t)
         wasActive=inBoost || inFrame || maxLoad>=100;
         if(l3_regs && (l3_regs[0]&1)) {
             const unsigned wantL3=(panelOff)?0u:
-                (inBoost || inFrame || maxLoad>=180)?l3_level:
-                (maxLoad>=60)?l3_mid:0u;
+                benchMode?(maxLoad>=120?l3_level:(maxLoad>=40?l3_mid:0u)):
+                ((inBoost || inFrame || maxLoad>=180)?l3_level:(maxLoad>=60)?l3_mid:0u);
             setL3(wantL3);
         }
     }
@@ -269,7 +292,7 @@ static void start()
     PE_parse_boot_argn("pong_cpu_policy",&mode,sizeof mode);
     PE_parse_boot_argn("pong_cpu_boost",&allowBoost,sizeof allowBoost);
     if(!mode)return;
-    if(mode>2){IOLog("Pong CPU: invalid pong_cpu_policy=%u; EPSS votes skipped\n",mode);return;}
+    if(mode>3){IOLog("Pong CPU: invalid pong_cpu_policy=%u; EPSS votes skipped\n",mode);return;}
     thread_t thread=THREAD_NULL;
     kern_return_t result=kernel_thread_start(worker,nullptr,&thread);
     if(result==KERN_SUCCESS)thread_deallocate(thread);

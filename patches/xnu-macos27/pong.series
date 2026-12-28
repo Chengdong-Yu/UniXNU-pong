@@ -1,6 +1,7 @@
 # Pong board adaptations on the UniXNU xnu-12377 macOS baseline.
 pong/stock-system-policy.patch
 pong/sm8475-machine-flags.patch
+pong/macos-lse-atomics.patch
 pong/native-requested-recovery-sync.patch
 pong/xcrun-path.patch
 pong/macos-software-aes-start.patch

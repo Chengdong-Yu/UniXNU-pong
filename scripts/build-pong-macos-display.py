@@ -81,7 +81,7 @@ def main():
     obj = out/'NativeLegacyDisplay.o'
     flags = ['-I', str(out), '-I', str(upstream.parent), '-I', str(args.device.resolve()/'package'), '-I', str(args.device.resolve()/'drivers/PongAdreno/ArmSmmu4K'),
              '-I', str(tree/'.cache/xnu-work/osfmk')]
-    if subprocess.run(helper.compile_command(record, source, obj, flags, []), cwd=record['directory']).returncode:
+    if subprocess.run(helper.compile_command(record, source, obj, flags, ['-O3']), cwd=record['directory']).returncode:
         raise SystemExit(f'Could not compile {source.name}')
     target.check_object(obj.read_bytes(), source.name)
     bind, owned = original_bindings(obj.read_bytes(), abi, reader)
@@ -116,7 +116,7 @@ def main():
         raise SystemExit('Display metaclass initializer is not visible for late registration')
     for name in ('PongMacGop.cpp', 'PongMacGopSurface.cpp', 'PongMacDpu.cpp', 'PongMacUpstreamHooks.cpp'):
         source, obj = args.device.resolve()/'package'/name, out/(Path(name).stem + '.o')
-        defines = [f'-DPONG_LEGACY_PARENT_SIZE={abi["instance_size"]}']
+        defines = ['-O3', f'-DPONG_LEGACY_PARENT_SIZE={abi["instance_size"]}']
         if name == 'PongMacGop.cpp':
             defines.append('-DPONG_MACOS_BLUETOOTH=1')
         if subprocess.run(helper.compile_command(record, source, obj, flags, defines), cwd=record['directory']).returncode:

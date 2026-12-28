@@ -328,10 +328,15 @@ static bool hardware_init()
        !wr(GEN7_CP_CHICKEN_DBG,1) || !wr(GEN7_CP_BV_CHICKEN_DBG,1) || !wr(GEN7_CP_LPAC_CHICKEN_DBG,1) ||
        !wr(GEN7_GPU_GMU_AO_GMU_CGC_MODE_CNTL,0x20000) || !wr(GEN7_GPU_GMU_AO_GMU_CGC_DELAY_CNTL,0x10111) ||
        !wr(GEN7_GPU_GMU_AO_GMU_CGC_HYST_CNTL,0x5555))return false;
-    for(const auto &p:PongCpHwcg)if(!wr(p[0],p[1]))return false;
-    /* gen7_hwcg_set finishes with the top-level enable after ALL leaf
-     * programming, even when the table itself contains an earlier copy. */
-    if(!wr(GEN7_RBBM_CLOCK_CNTL,0x8aa8aa82) || rd(GEN7_RBBM_CLOCK_CNTL)!=0x8aa8aa82)return false;
+    unsigned hwcg=1;PE_parse_boot_argn("pong_gpu_hwcg",&hwcg,sizeof hwcg);
+    if(hwcg) {
+        for(const auto &p:PongCpHwcg)if(!wr(p[0],p[1]))return false;
+        /* gen7_hwcg_set finishes with the top-level enable after ALL leaf
+         * programming, even when the table itself contains an earlier copy. */
+        if(!wr(GEN7_RBBM_CLOCK_CNTL,0x8aa8aa82) || rd(GEN7_RBBM_CLOCK_CNTL)!=0x8aa8aa82)return false;
+    } else {
+        if(!wr(GEN7_RBBM_CLOCK_CNTL,0) || rd(GEN7_RBBM_CLOCK_CNTL)!=0)return false;
+    }
     /* IFPC/preemption/dynamic counters disabled. cpu_gpu_lock=16bytes,
      * followed by actual gen7 static register/value pairs. */
     constexpr unsigned count=sizeof(PongCpRestore)/sizeof(*PongCpRestore);
@@ -649,6 +654,8 @@ IOReturn PongAdrenoCpStart(PongGpuGmuDevice *gmu)
     if(status || !ticks)return status?status:kIOReturnNotReady;
     unsigned timeline=1;PE_parse_boot_argn("pong_gpu_timeline",&timeline,sizeof timeline);
     gpu->ring.setTimeline(timeline!=0);
+    unsigned spin_us=0;PE_parse_boot_argn("pong_gpu_spin_us",&spin_us,sizeof spin_us);
+    gpu->ring.setSpinUs(spin_us);
     native_adreno_gpu_ticks=[]()->uint64_t{uint64_t value=0;if(gpu && !gpu->poisoned)(void)gpu->timer.read(&value);return value;};
     gpu->started=true;native_adreno_wc_enabled=1;
     coherenceProbe(&gpu->vm);

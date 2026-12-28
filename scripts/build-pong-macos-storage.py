@@ -133,7 +133,7 @@ def main():
         sources.append(key_source)
     flags = ['-include', str(macos), '-DPONG_MACOS_STORAGE=1', '-DNATIVE_VERIFIED_POLICY_HANDOFF=1',
              '-Wno-missing-designated-field-initializers',
-             '-DXNU_PONG_UFS_DATA=0', '-DXNU_PONG_EARLY_TRACE=0']
+             '-O3', '-DXNU_PONG_UFS_DATA=0', '-DXNU_PONG_EARLY_TRACE=0']
     for role in ('os', 'systemos', 'app'):
         identity = str(uuid.UUID(profile['root'][role + '_volume_uuid'])).upper()
         flags.append(f'-DPONG_UFS_{role.upper()}_UUID="{identity}"')
