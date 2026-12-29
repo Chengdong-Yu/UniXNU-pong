@@ -11,7 +11,8 @@ struct PongWan {
     uint32_t subscriberNode=0,subscriberPort=0,error=0,attempts=0;
     uint16_t transaction=0;uint64_t deadline=0;
     uint16_t filterTransaction=0;bool filterPending=false;
-    unsigned notifiedFilters=0,filterAttempts=0,filterGeneration=0;uint64_t filterDeadline=0;
+    unsigned notifiedFilters=0,filterAttempts=0,filterGeneration=0,initRounds=0,filterRounds=0;
+    uint64_t filterDeadline=0,initBackoffUntil=0,filterBackoffUntil=0;
     uint8_t config[128]{};unsigned configBytes=0,notifications=0,requestLogs=0;
     uint32_t configFields=0,lastNotificationPipe=~0u,lastNotificationStatus=~0u;
     struct RequestRecord {uint16_t message,transaction;uint32_t bytes,result,fields;} history[16]{};
@@ -63,8 +64,11 @@ struct PongWan {
         if(added){remote=*s;present=true;}
         else if(present&&s->node==remote.node&&s->port==remote.port) {
             modemRules.revoke();
-            present=driverReady=ucReady=subscribed=indicated=false;filterPending=false;notifiedFilters=0;
-            if(setup)fail(ENETDOWN,"modem service removed");
+            present=driverReady=ucReady=subscribed=indicated=false;
+            initialSent=filterPending=false;notifiedFilters=0;
+            attempts=filterAttempts=initRounds=filterRounds=0;
+            initBackoffUntil=filterBackoffUntil=0;head=count=0;
+            IOLog("Pong WAN: modem service removed; link revoked, awaiting re-announcement\n");
         }
     }
     uint32_t u32(uint8_t *out,unsigned cap,unsigned kind,uint32_t value) {
@@ -403,8 +407,15 @@ struct PongWan {
                 head=(head+1)%8;--count;
             }
         }
-        if(initialSent&&nowMs()>=deadline){initialSent=false;if(attempts>=3)fail(ETIMEDOUT,"INIT_DRIVER response");}
-        if(present&&!driverReady&&!initialSent&&!failed) {
+        if(initialSent&&nowMs()>=deadline){
+            initialSent=false;
+            if(attempts>=3){
+                if(initRounds<2){++initRounds;attempts=0;initBackoffUntil=nowMs()+15000;
+                    IOLog("Pong WAN: INIT_DRIVER timeout, retry round=%u in 15s\n",initRounds);}
+                else fail(ETIMEDOUT,"INIT_DRIVER response");
+            }
+        }
+        if(present&&!driverReady&&!initialSent&&!failed&&nowMs()>=initBackoffUntil) {
             uint8_t request[256];++transaction;if(!transaction)++transaction;
             const unsigned bytes=initRequest(request,sizeof request);
             if(bytes&&!pong_modem_qrtr_send(&control.qrtr,IpaClientPort,remote.node,remote.port,request,bytes)) {
@@ -420,10 +431,14 @@ struct PongWan {
         }
         if(filterPending&&nowMs()>=filterDeadline) {
             filterPending=false;
-            if(filterAttempts>=3){fail(ETIMEDOUT,"physical filter-install notification response");return;}
+            if(filterAttempts>=3){
+                if(filterRounds<2){++filterRounds;filterAttempts=0;filterBackoffUntil=nowMs()+5000;
+                    IOLog("Pong WAN: filter notification timeout, retry round=%u in 5s\n",filterRounds);}
+                else{fail(ETIMEDOUT,"physical filter-install notification response");return;}
+            }
         }
         if(present&&driverReady&&ipaFilters.generation&&!ipaFilters.pending&&
-            ipaFilters.generation==modemRules.generation&&notifiedFilters!=ipaFilters.generation&&!filterPending) {
+            ipaFilters.generation==modemRules.generation&&notifiedFilters!=ipaFilters.generation&&!filterPending&&nowMs()>=filterBackoffUntil) {
             uint8_t request[512];uint16_t next=transaction+1;if(!next)next=1;
             const unsigned bytes=ipaFilters.notification(request,sizeof request,next);
             if(bytes&&!pong_modem_qrtr_send(&control.qrtr,IpaClientPort,remote.node,remote.port,request,bytes)) {

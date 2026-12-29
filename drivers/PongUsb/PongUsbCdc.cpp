@@ -969,13 +969,14 @@ static void worker(void *,wait_result_t) {
   if(pong_video_probe)pong_video_probe();
   if(pong_cellular_macos_start)(void)pong_cellular_macos_start();
   bool hosting=false;
-  bool hostAttempted=false;
+  unsigned hostAttempts=0;
+  unsigned deviceStartFails=0;
   bool hostDeferred=false;
   bool returningToDevice=false;
   bool reportHostSession=false;
   auto previousRole=PongUsbRole::Unknown;
   HostStatus hostStatus{};
-  uint64_t nextHostSample=0,nextRepeaterSample=0,nextRoleRetry=0,hostStableSince=0;
+  uint64_t nextHostSample=0,nextRepeaterSample=0,nextRoleRetry=0,nextHostRetry=0,nextDeviceRetry=0,hostStableSince=0;
   PongUsbPowerStatus hostPower{};
   for(;;) {
    const uint64_t now=phyNow();
@@ -985,8 +986,8 @@ static void worker(void *,wait_result_t) {
    const bool newDevice=role==PongUsbRole::Device && previousRole!=role;
    previousRole=role;
    if(role!=PongUsbRole::Host) {
-    hostAttempted=hostDeferred=false;
-    hostStableSince=0;
+    hostAttempts=0;hostDeferred=false;
+    hostStableSince=0;nextHostRetry=0;
    } else if(!hostStableSince || hostPower.source!=power.source || hostPower.operatingMode!=power.operatingMode) {
     hostStableSince=now;
     hostPower=power;
@@ -1006,8 +1007,13 @@ static void worker(void *,wait_result_t) {
      continue;
     }
     hosting=false;
-    if(role==PongUsbRole::Device && !startDevice(false)) {
-     IOLog("Pong USB: restart device after host failed\n");
+    if(role==PongUsbRole::Device) {
+     if(startDevice(false)) {deviceStartFails=0;nextDeviceRetry=0;}
+     else {
+      const uint32_t delay=deviceStartFails<3?(250u<<deviceStartFails):2000u;
+      ++deviceStartFails;nextDeviceRetry=now+delay;
+      IOLog("Pong USB: restart device after host failed (retry=%u in %ums)\n",deviceStartFails,delay);
+     }
     }
    } else if(dualRole && !hosting && role==PongUsbRole::Detached && deviceRunning) {
     sessionDeadline=0;
@@ -1017,11 +1023,15 @@ static void worker(void *,wait_result_t) {
     } else {
      IOLog("Pong USB: device stopped on detach\n");
     }
-   } else if(!hosting && role==PongUsbRole::Device && !deviceRunning) {
-    if(!startDevice(false)) {
-     IOLog("Pong USB: start device on attach failed\n");
+   } else if(!hosting && role==PongUsbRole::Device && !deviceRunning && now>=nextDeviceRetry) {
+    if(startDevice(false)) {deviceStartFails=0;nextDeviceRetry=0;}
+    else {
+     const uint32_t delay=deviceStartFails<3?(250u<<deviceStartFails):2000u;
+     ++deviceStartFails;nextDeviceRetry=now+delay;
+     if(deviceStartFails<=4||!(deviceStartFails&7u))
+      IOLog("Pong USB: start device on attach failed (retry=%u in %ums)\n",deviceStartFails,delay);
     }
-   } else if(!hosting && role==PongUsbRole::Host && !hostAttempted &&
+   } else if(!hosting && role==PongUsbRole::Host && hostAttempts<5 && now>=nextHostRetry &&
              !__atomic_load_n(&rebootPending,__ATOMIC_ACQUIRE)) {
     if(now-hostStableSince<120) {
      IOSleep(10);
@@ -1033,7 +1043,8 @@ static void worker(void *,wait_result_t) {
      IOSleep(20);
      continue;
     }
-    hostAttempted=true;
+    ++hostAttempts;
+    nextHostRetry=now+1000;
     if(!identity.installed && !prepareHostDma()) {
      IOLog("Pong USB host: XNU DMA range preparation failed\n");
     } else if(deviceRunning && !stopDevice()) {
@@ -1059,7 +1070,8 @@ static void worker(void *,wait_result_t) {
      { const unsigned cap=core.r(0)&0xff;
        if(cap>=0x20 && !(cap&3)) (void)wait(cap+4,1u<<11,0,1000); }
      hosting=pong_usb_host_start(power.source);
-     if(!hosting) {
+     if(hosting) {hostAttempts=0;nextHostRetry=0;}
+     else {
       IOLog("Pong USB host: controller start failed, rolling back to device\n");
       returningToDevice=!returnToDevice(hostStatus);
       if(returningToDevice) {
@@ -1104,10 +1116,15 @@ static void worker(void *,wait_result_t) {
     IOSleep(10);
     continue;
    }
-   if(failed) {
+   if(failed && now>=nextDeviceRetry) {
     IOLog("PongUSB: CDC error, restarting device controller\n");
     stopDevice();
-    startDevice(false);
+    if(startDevice(false)) {deviceStartFails=0;nextDeviceRetry=0;}
+    else {
+     const uint32_t delay=deviceStartFails<3?(250u<<deviceStartFails):2000u;
+     ++deviceStartFails;nextDeviceRetry=now+delay;
+     IOLog("PongUSB: CDC restart failed (retry=%u in %ums)\n",deviceStartFails,delay);
+    }
     continue;
    }
    if(newDevice && !configured && !portOverride) {

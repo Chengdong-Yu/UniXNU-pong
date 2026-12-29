@@ -546,7 +546,7 @@ void stop(bool drain=true){
 }
 #include "PongWcd938.h"
 #include "PongCapture.h"
-void worker(void *,wait_result_t){uint64_t end=nowMs()+90000;while(!up&&nowMs()<end)IOSleep(100);if(!up||!framework()){fail(1,-60);return;}IOLog("PongAudio: APM framework ready\n");if(!setupBus()){fail(2,-6);return;}if(!setupAmps()){fail(3,-6);return;}
+void worker(void *,wait_result_t){uint64_t end=nowMs()+90000;while(!up&&nowMs()<end)IOSleep(100);bool fwOk=false;for(unsigned i=0;i<3&&up&&!fwOk;i++){if(i)IOSleep(1000);fwOk=framework();}if(!up||!fwOk){fail(1,-60);return;}IOLog("PongAudio: APM framework ready\n");if(!setupBus()){fail(2,-6);return;}bool ampOk=false;for(unsigned i=0;i<3&&!ampOk;i++){if(i){IOLog("PongAudio: TFA setup retry %u/3\n",i+1);IOSleep(500);}ampOk=setupAmps();}if(!ampOk){fail(3,-6);return;}
  // Tertiary MI2S pins: sck121, data0 122, ws123, data1 124, function1 / 8mA.
  for(unsigned n=121;n<=124;n++)pin(n,(1u<<2)|(3u<<6),-1);
  if(!setupDma()){fail(4,-12);return;}if(!shared()||!openGraphs()){amps(false);fail(5,native_audio_stats[1]);return;}
@@ -558,8 +558,10 @@ void worker(void *,wait_result_t){uint64_t end=nowMs()+90000;while(!up&&nowMs()<
   pongWcd.stage,pongWcd.error,pongWcd.device,pongWcd.version,pongWcd.identity,captureStage,captureError,captureQualified,capturePeak);
  __atomic_or_fetch(&ctl->state,ShengAudioOutputReady,__ATOMIC_RELEASE);if(!pong_audio_service_classes_ready()){fail(6,-2);return;}__atomic_store_n(&serving,1,__ATOMIC_RELEASE);sheng_audio_service_start();if(native_audio_service[0]!=1){__atomic_store_n(&serving,0,__ATOMIC_RELEASE);ctl->state=0;amps(false);fail(6,-3);return;}IOLog("PongAudio: TFA9873 stereo output service published\n");native_audio_stats[0]=7;
  for(;;){
-  if(!up||(smmu.r(cbOffset+0x58)&0xc00001feu)){
-   if(up)IOLog("PongAudio: SID1801 SMMU fault FSR=%x FAR=%x%08x FSYNR0=%x\n",smmu.r(cbOffset+0x58),smmu.r(cbOffset+0x64),smmu.r(cbOffset+0x60),smmu.r(cbOffset+0x68));
+  const bool smmuFault=(smmu.r(cbOffset+0x58)&0xc00001feu)!=0;
+  if(!up&&!smmuFault){uint64_t grace=nowMs()+500;while(!up&&nowMs()<grace)IOSleep(25);}
+  if(!up||smmuFault){
+   if(smmuFault)IOLog("PongAudio: SID1801 SMMU fault FSR=%x FAR=%x%08x FSYNR0=%x\n",smmu.r(cbOffset+0x58),smmu.r(cbOffset+0x64),smmu.r(cbOffset+0x60),smmu.r(cbOffset+0x68));
    if(running)stop(false);
    if(captureQualified||capturing)captureFail(16,EIO);
    ctl->state=0;

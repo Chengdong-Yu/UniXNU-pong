@@ -316,6 +316,7 @@ struct State {
     volatile uint32_t irqPending = 0, workPending = 0;
     bool initSignalled = false;
     uint64_t suspendAt = 0, recoveryAt = 0;
+    unsigned recoveryRetries = 0;
     struct qcom_iris_vpu_io vpuIo = {};
     struct qcom_iris_mmu mmu = {};
     struct qcom_iris_core core = {};
@@ -775,6 +776,18 @@ void workThread(void *, wait_result_t) {
         if (v.recoveryAt && now >= v.recoveryAt) {
             v.recoveryAt = 0;
             qcom_iris_core_recover(&v.core);
+            if (v.core.state == QcomIrisCoreError) {
+                if (v.recoveryRetries < 5) {
+                    const unsigned delayMs = v.recoveryRetries < 4 ? (1000u << v.recoveryRetries) : 16000u;
+                    ++v.recoveryRetries;
+                    IOLog("PongIris: recovery failed (attempt %u/5), retrying in %ums\n", v.recoveryRetries, delayMs);
+                    v.recoveryAt = nowMs() + delayMs;
+                } else {
+                    IOLog("PongIris: recovery exhausted after %u retries; parked in error\n", v.recoveryRetries);
+                }
+            } else {
+                v.recoveryRetries = 0;
+            }
         }
         if (v.suspendAt && nowMs() >= v.suspendAt) {
             v.suspendAt = 0;
@@ -1066,11 +1079,21 @@ void irisWorker(void *, wait_result_t) {
 
     /* Run real Milestone 1 HFI Gen 2 init immediately so hardware handshake is verified at boot. */
     IOLockLock(v.lock);
-    v.core.usage++;
-    rc = qcom_iris_core_init(&v.core);
-    updateStats();
-    if (rc) {
+    for (unsigned attempt = 0; attempt < 3; ++attempt) {
+        v.core.usage++;
+        rc = qcom_iris_core_init(&v.core);
+        updateStats();
+        if (!rc) break;
         dumpInitDiag();
+        qcom_iris_core_deinit(&v.core);
+        if (attempt < 2) {
+            IOLog("PongIris: core_init attempt %u/3 failed (%d); retrying\n", attempt + 1, rc);
+            IOLockUnlock(v.lock);
+            IOSleep(1000);
+            IOLockLock(v.lock);
+        }
+    }
+    if (rc) {
         IOLockUnlock(v.lock);
         fail(StCoreInit, rc, "qcom_iris_core_init failed");
         return;

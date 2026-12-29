@@ -41,6 +41,8 @@ bool lastPdUnsupported = false;
 bool lastPdActive = false;
 uint64_t nextTick = 0;
 uint64_t nextStatusPoll = 0;
+uint64_t nextUcsiRecoverAt = 0;
+unsigned ucsiAutoRecoveries = 0;
 PongUsbRole lastRole = PongUsbRole::Unknown;
 
 void sendOut(const uint8_t *msg, uint32_t len)
@@ -179,7 +181,8 @@ void state(void *, int up)
     lastPdUnsupported = false;
     lastPdActive = false;
     lastRole = PongUsbRole::Unknown;
-    nextTick = nextStatusPoll = 0;
+    nextTick = nextStatusPoll = nextUcsiRecoverAt = 0;
+    ucsiAutoRecoveries = 0;
     bmCb = battmgrClient;
     bmCtx = battmgrContext;
     IOLog("Pong USB: PMIC UCSI GLINK %s\n", online ? "up" : "down");
@@ -319,7 +322,20 @@ PongUsbRole pong_usb_ucsi_poll(uint64_t now, PongUsbPowerStatus *power)
         if (ucsi.polling && now >= nextTick) {
             outLen = ucsi_tick(&ucsi, out);
             nextTick = now + kUcsiPollMs;
+        } else if (ucsi.state == kUcsiFailed && ucsiAutoRecoveries < 5 && now >= nextUcsiRecoverAt) {
+            const uint32_t delayMs = ucsiAutoRecoveries < 4 ? (2000u << ucsiAutoRecoveries) : 30000u;
+            const uint32_t prevRec = ucsi.recoveries + 1u;
+            const uint32_t prevErr = ucsi.errors;
+            ++ucsiAutoRecoveries;
+            nextUcsiRecoverAt = now + delayMs;
+            outLen = ucsi_start(&ucsi, out);
+            ucsi.recoveries = prevRec;
+            ucsi.errors = prevErr;
+            nextTick = now + kUcsiPollMs;
+            IOLog("Pong USB: UCSI auto-recovery attempt=%u backoff=%ums\n", ucsiAutoRecoveries, delayMs);
         } else if (ucsi.state == kUcsiReady && !ucsi.polling && !ucsi.change_pending) {
+            ucsiAutoRecoveries = 0;
+            nextUcsiRecoverAt = 0;
             if (now >= nextStatusPoll) {
                 nextStatusPoll = now + 1000;
                 outLen = ucsi_command(&ucsi, kUcsiAskStatus, out, kUcsiStatus);

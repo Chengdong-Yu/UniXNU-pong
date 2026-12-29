@@ -54,6 +54,7 @@ constexpr size_t ArenaBytes=64*1024*1024, TableBytes=512*1024;
 struct Window {
  IOMemoryMap *map=nullptr; volatile uint8_t *v=nullptr; size_t n=0;
  bool open(uint64_t pa,size_t bytes) {
+  if(v)return true;
   auto m=IODeviceMemory::withRange(pa,bytes); if(!m)return false;
   map=m->map(kIOMapAnywhere|kIOMapInhibitCache);m->release();
   n=bytes;v=map?reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress()):nullptr;return v;
@@ -192,6 +193,7 @@ bool supplies() {
  IOFreeData(copy,0x20000);if(ok)log(6,"SM8475 WLAN rail requests acknowledged");return ok;
 }
 bool coldLink() {
+ hostMmioReady=false;
  if(!gcc.open(0x100000,0xa0000)||!tlmm.open(0xf100000,0xd0000))return false;
  // REC leaves PCIe0 suspended. Only GCC/TLMM are accessible at this point:
  // even an LTSSM read from PARF can cause a NoC fault while GDSC/AHB is off.
@@ -594,7 +596,7 @@ int cfgRead(int o,int n,uint32_t *v) {unsigned off=unsigned(o);if(off&0x80000000
 int cfgWrite(int o,int n,uint32_t v) {unsigned off=unsigned(o);if(off&0x80000000)off=(off&0x7fffffff)+pcieCap;if((n!=1&&n!=2&&n!=4)||off>4096-unsigned(n)||(off&(unsigned(n)-1)))return -1;if(off<0x40&&!(off==4&&n==2&&dmaOwned&&(v&~7u)==0))return -1;if(n==1)cfg.v[off]=uint8_t(v);else if(n==2)*reinterpret_cast<volatile uint16_t *>(cfg.v+off)=uint16_t(v);else cfg.w(off,v);__asm__ volatile("dsb sy":::"memory");return 0;}
 int msiTarget(uint32_t *lo,uint32_t *hi,uint32_t *data) {if(!dmaOwned)return -1;*lo=uint32_t(Iova+0x40);*hi=0;*data=0;return 0;}
 void *mapPhys(uint64_t pa,size_t n) {if(pa>=0x60200000&&pa<0x60400000&&n<=0x60400000-pa)return const_cast<uint8_t *>(bar.v)+pa-0x60200000;return nullptr;}
-volatile uint32_t msiArrivals, msiEmptyTrips, gWifiTicks, gWifiPhase, gWifiIrqCalls, gWifiWakeCalls;
+volatile uint32_t msiArrivals, msiEmptyTrips, msiStormTripped, gWifiTicks, gWifiPhase, gWifiIrqCalls, gWifiWakeCalls;
 void signalWorker() {__atomic_fetch_add(&gWifiWakeCalls,1,__ATOMIC_RELAXED);__atomic_store_n(&wake,1,__ATOMIC_RELEASE);thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&wake)));}
 void waitWorker(unsigned ms) {
  // UniXNU's MSI/TX wait: arm before rechecking, so an event in the gap
@@ -616,8 +618,8 @@ void irq(void *) {
  empty=pending?0:empty+1;
  totalEmpty=pending?0:totalEmpty+1;
  if(empty==64){__atomic_fetch_add(&msiEmptyTrips,1,__ATOMIC_RELAXED);empty=0;}
- // Storm guard (matches Sheng WifiProbe): disable receiver and fall back to polling.
- if(totalEmpty>100000){dbi.w(MsiEnable,0);parf.w(0x22c,0);}
+ // Storm guard (matches Sheng WifiProbe): disable receiver and fall back to fast polling.
+ if(totalEmpty>100000){dbi.w(MsiEnable,0);parf.w(0x22c,0);__atomic_store_n(&msiStormTripped,1u,__ATOMIC_RELEASE);}
  signalWorker();
 }
 void worker(void *,wait_result_t) {
@@ -637,7 +639,7 @@ void worker(void *,wait_result_t) {
  if(n==180){fail("native root Pong firmware unavailable; WiFi skipped");goto done;}
 #endif
  IOSleep(2000);
- if(!coldLink()||!isolation())goto done;
+ {bool linked=false;for(unsigned attempt=0;attempt<3;++attempt){if(coldLink()){linked=true;break;}IOLog("PongWifi: coldLink attempt %u/3 failed; retrying\n",attempt+1);if(attempt<2)IOSleep(2000);}if(!linked||!isolation())goto done;}
  // nw_abi.h requires events before start/step. Early station completion
  // must not be lost while the board is still waiting for its hardware MAC.
  if(!pong_wifi_net_prepare()){fail("network event setup failed");goto done;}
@@ -654,7 +656,7 @@ void worker(void *,wait_result_t) {
   if(cfgWrite(4,2,6))goto done;
   initDeadline=now()+90000;int r=nw_wifi_start(&platform,&board);if(r){IOLog("PongWifi: ath11k start failed=%d\n",r);goto done;}
  }
- {bool net=false,irqSeen=false;uint32_t seenEmpty=0;uint64_t sliceStarted=now();for(;;){if(!irqSeen&&__atomic_load_n(&msiArrivals,__ATOMIC_RELAXED)){irqSeen=true;log(6,"QCA6490 MSI delivered by GIC");}uint32_t emp=__atomic_load_n(&msiEmptyTrips,__ATOMIC_RELAXED);if(emp!=seenEmpty){seenEmpty=emp;if(emp<=4)IOLog("PongWifi: empty MSI burst x64 count=%u msi=%u (kept armed)\n",emp,__atomic_load_n(&msiArrivals,__ATOMIC_RELAXED));}__atomic_fetch_add(&gWifiTicks,1,__ATOMIC_RELAXED);__atomic_store_n(&gWifiPhase,1,__ATOMIC_RELAXED);poll();__atomic_store_n(&gWifiPhase,2,__ATOMIC_RELAXED);int busy=nw_wifi_step();pong_wifi_net_flush_rx();__atomic_store_n(&gWifiPhase,3,__ATOMIC_RELAXED);nw_wifi_status st={};nw_wifi_status_get(&st);
+ {bool net=false,irqSeen=false,stormLogged=false;uint32_t seenEmpty=0;uint64_t sliceStarted=now();for(;;){if(!irqSeen&&__atomic_load_n(&msiArrivals,__ATOMIC_RELAXED)){irqSeen=true;log(6,"QCA6490 MSI delivered by GIC");}const bool storm=__atomic_load_n(&msiStormTripped,__ATOMIC_ACQUIRE)!=0;if(storm&&!stormLogged){stormLogged=true;IOLog("PongWifi: MSI storm guard tripped; falling back to 2ms polling\n");}uint32_t emp=__atomic_load_n(&msiEmptyTrips,__ATOMIC_RELAXED);if(emp!=seenEmpty){seenEmpty=emp;if(emp<=4)IOLog("PongWifi: empty MSI burst x64 count=%u msi=%u (kept armed)\n",emp,__atomic_load_n(&msiArrivals,__ATOMIC_RELAXED));}__atomic_fetch_add(&gWifiTicks,1,__ATOMIC_RELAXED);__atomic_store_n(&gWifiPhase,1,__ATOMIC_RELAXED);poll();__atomic_store_n(&gWifiPhase,2,__ATOMIC_RELAXED);int busy=nw_wifi_step();pong_wifi_net_flush_rx();__atomic_store_n(&gWifiPhase,3,__ATOMIC_RELAXED);nw_wifi_status st={};nw_wifi_status_get(&st);
    if(!net&&st.channels&&st.state!=NW_STA_OFF&&nw_wifi_stats.stage>=4&&!nw_wifi_stats.last_err){bool valid=false;for(unsigned i=0;i<6;i++)valid|=st.mac[i]!=0;if(valid&&!(st.mac[0]&1)){initDeadline=0;net=true;
      auto chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);if(chosen){chosen->setProperty("mac-address-wifi0",st.mac,6);chosen->release();}
 #if !PONG_WIFI_MACOS
@@ -664,7 +666,7 @@ void worker(void *,wait_result_t) {
      pong_wifi_net_start(st.mac);log(6,"QCA6490 station ready; starting actual scan");nw_wifi_scan(nullptr,0);
    }}
    __atomic_store_n(&gWifiPhase,4,__ATOMIC_RELAXED);
-   if(!busy){waitWorker(irqSeen?10:1);sliceStarted=now();}
+   if(!busy){waitWorker(storm?2:(irqSeen?10:1));sliceStarted=now();}
    else if(now()-sliceStarted>=4){thread_yield_to_preemption();sliceStarted=now();}
    __atomic_store_n(&gWifiPhase,5,__ATOMIC_RELAXED);
  }}

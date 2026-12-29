@@ -103,7 +103,9 @@ class PongBacklight : public IOService {
     IOTimerEventSource *timer = nullptr;
     const OSMetaClass *appleClass = nullptr;
     bool published = false, stopped = false, inFlight = false;
-    bool leaseHeld = false, leaseBusy = false;
+    bool leaseHeld = false, leaseBusy = false, waitingDmaClear = false;
+    uint32_t errorRetries = 0;
+    uint64_t retryAfter = 0;
     bool needVerification = false;
     bool lowPowerWrite = true, retriedWrite = false;
     volatile uint32_t dark = 0;
@@ -133,9 +135,11 @@ class PongBacklight : public IOService {
         if (value && value < board.minimum) value = board.minimum;
         return value;
     }
-    void acknowledge() {
-        // Preserve interrupt masks, W1C only our command/BTA completions.
-        wr(InterruptControl, (rd(InterruptControl) & EnableMask) | DmaDone | BtaDone);
+    void acknowledge(bool clearErrors = false) {
+        // Preserve interrupt masks, W1C only our command/BTA completions (and errors when DMA is idle).
+        uint32_t bits = DmaDone | BtaDone;
+        if (clearErrors) bits |= ErrorPending;
+        wr(InterruptControl, (rd(InterruptControl) & EnableMask) | bits);
     }
     bool canBegin() const {
         return !inFlight && !__atomic_load_n(&stopped, __ATOMIC_ACQUIRE) &&
@@ -303,6 +307,37 @@ class PongBacklight : public IOService {
         IOLog("PongBacklight: %s; requests=%u writes=%u reads=%u status=%x irq=%x ack=%x rx=%x data=%08x/%08x\n",
               reason, __atomic_load_n(&requests, __ATOMIC_RELAXED), writes, reads, rd(Status), rd(InterruptControl), rd(AckError),rd(ReadControl),rd(ReadData0),rd(ReadData1));
     }
+    void recoverTransient(const char *reason, bool wasInFlight) {
+        // Never reset/reuse FIFO while DMA is still busy; park until DMA clears.
+        if (wasInFlight && (rd(Status) & DmaBusy)) {
+            if (!waitingDmaClear) {
+                waitingDmaClear = true;
+                setProperty("PongBacklightError", reason);
+                IOLog("PongBacklight: %s with DMA busy; waiting for DMA to retire status=%x irq=%x ack=%x\n",
+                      reason, rd(Status), rd(InterruptControl), rd(AckError));
+            }
+            timer->setTimeoutMS(250);
+            return;
+        }
+        waitingDmaClear = false;
+        if (inFlight) restoreTransaction();
+        if (!(rd(Status) & DmaBusy) && (rd(InterruptControl) & ErrorPending)) acknowledge(true);
+        const uint32_t attempt = ++errorRetries;
+        setProperty("PongBacklightError", reason);
+        if (attempt <= 4 || !(attempt & 15u))
+            IOLog("PongBacklight: transient %s (retry=%u); status=%x irq=%x ack=%x\n",
+                  reason, attempt, rd(Status), rd(InterruptControl), rd(AckError));
+        if (attempt <= 8) {
+            const uint32_t shift = attempt > 4 ? 4u : attempt - 1u;
+            const uint32_t delayMs = 100u << shift;
+            retryAfter = nowNs() + (uint64_t)delayMs * 1000000ULL;
+            timer->setTimeoutMS(delayMs > 1000u ? 1000u : delayMs);
+        } else {
+            // Pause background retries without permanently latching stopped; next OS request retries.
+            retryAfter = 0;
+            IOLog("PongBacklight: paused auto-retry after %u errors; next brightness request will retry\n", attempt);
+        }
+    }
     void publishFirst() {
         // Use the actual AppleARMPlatform metaclass for CoreBrightness's
         // conformance query. The getter below is compiled against Darwin24;
@@ -347,15 +382,33 @@ class PongBacklight : public IOService {
             from = level; goal = clamped((latest >> 16) & 0xffff);
             fadeStart = nowNs(); fadeDuration = (latest & 0xffff) * 1000000ULL;
             retriedWrite = false;
+            errorRetries = 0;
+            retryAfter = 0;
+        }
+        if (waitingDmaClear) {
+            if (rd(Status) & DmaBusy) { timer->setTimeoutMS(250); return; }
+            waitingDmaClear = false;
+            if (inFlight) restoreTransaction();
+            if (rd(InterruptControl) & ErrorPending) acknowledge(true);
+            IOLog("PongBacklight: stalled DMA retired; resuming backlight control\n");
+        }
+        if (retryAfter) {
+            const uint64_t now = nowNs();
+            if (now < retryAfter) {
+                uint64_t remMs = (retryAfter - now + 999999ULL) / 1000000ULL;
+                timer->setTimeoutMS((uint32_t)(remMs > 1000ULL ? 1000ULL : remMs));
+                return;
+            }
+            retryAfter = 0;
         }
         if (inFlight) {
             const uint32_t irq = rd(InterruptControl);
-            if (irq & ErrorPending) { fail("DSI command error"); return; }
+            if (irq & ErrorPending) { recoverTransient("DSI command error", true); return; }
             bool done = (irq & DmaDone) && !(rd(Status) & DmaBusy);
             if (done && (operation == ReadInitial || operation == ReadVerify))
                 done = (irq&BtaDone) && (rd(ReadControl)>>16)>=4;
             if (!done) {
-                if (nowNs() >= deadline) { fail("DSI command/readback timeout"); return; }
+                if (nowNs() >= deadline) { recoverTransient("DSI command/readback timeout", true); return; }
                 timer->setTimeoutMS(1); return;
             }
             uint32_t returned = 0;
@@ -375,7 +428,7 @@ class PongBacklight : public IOService {
             if (operation == SetReadSize) {
                 if (!startQuery()) {
                     if (leaseBusy) { timer->setTimeoutMS(1); return; }
-                    fail("DSI BTA engine unavailable"); return;
+                    recoverTransient("DSI BTA engine unavailable", false); return;
                 }
                 timer->setTimeoutMS(1); return;
             } else if (operation == WriteLevel) {
@@ -407,6 +460,7 @@ class PongBacklight : public IOService {
                     level = clamped(returned);
                     removeProperty("PongBacklightError");
                     retriedWrite = false;
+                    errorRetries = 0;
                 }
                 if (!published) { from = goal = level; publishFirst(); }
                 else if (!__atomic_load_n(&dark, __ATOMIC_ACQUIRE)) publishLevel();
@@ -420,14 +474,14 @@ class PongBacklight : public IOService {
             if (nowNs() < verifyAfter) { timer->setTimeoutMS(2); return; }
             if (!startRead(ReadVerify)) {
                 if (leaseBusy) { timer->setTimeoutMS(1); return; }
-                fail("DSI readback engine unavailable"); return;
+                recoverTransient("DSI readback engine unavailable", false); return;
             }
             timer->setTimeoutMS(1); return;
         }
         if (!published) {
             if (!startRead(ReadInitial)) {
                 if (leaseBusy) { timer->setTimeoutMS(1); return; }
-                fail("DSI engine not ready at handoff"); return;
+                recoverTransient("DSI engine not ready at handoff", false); return;
             }
             timer->setTimeoutMS(1); return;
         }
@@ -446,7 +500,7 @@ class PongBacklight : public IOService {
             const uint32_t words[] = {0xc0390003u, 0xff000051u | (wire << 8)};
             if (!beginTransaction(words, 2, lowPowerWrite)) {
                 if (leaseBusy) { timer->setTimeoutMS(1); return; }
-                fail("DSI write engine unavailable"); return;
+                recoverTransient("DSI write engine unavailable", false); return;
             }
             operation = WriteLevel;
             timer->setTimeoutMS(1);
@@ -535,6 +589,7 @@ public:
             const uint32_t restore = __atomic_load_n(&savedUserLevel, __ATOMIC_ACQUIRE);
             if (restore) __atomic_store_n(&request, (1ULL << 63) | ((uint64_t)restore << 16), __ATOMIC_RELEASE);
         }
+        errorRetries = 0; retryAfter = 0;
         if (pong_proled_glyph_screen_level)
             pong_proled_glyph_screen_level(isDark ? 0u : __atomic_load_n(&savedUserLevel, __ATOMIC_ACQUIRE), board.maximum, isDark);
         timer->setTimeoutUS(1);

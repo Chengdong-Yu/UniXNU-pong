@@ -1012,23 +1012,36 @@ touch_thread(__unused void *parameter, __unused wait_result_t result)
     tlmm=ml_io_map(TLMM_PHYS,TLMM_SIZE);gcc=ml_io_map(GCC_PHYS,GCC_SIZE);
     se=ml_io_map(SE_PHYS,SE_SIZE);
     cmd_db=ml_io_map_wcomb(CMD_DB_PHYS,CMD_DB_SIZE);
-    if (!tlmm || !gcc || !se || !cmd_db || !bring_up()) {
-        printf("Pong touch: Goodix initialization failed; normal UI boot continues\n");
+    if (!tlmm || !gcc || !se || !cmd_db) {
+        printf("Pong touch: Goodix MMIO mapping failed; normal UI boot continues\n");
         thread_terminate(current_thread());return;
     }
-    /* A readable firmware identity does not mean the controller is scanning:
-     * Android/REC may leave it in sleep or gesture mode. Pong's vendor
-     * brl_resume() resets this already identified Berlin controller. Resume
-     * before publishing input, and require the real firmware/report ABI again.
-     * No firmware upload or fabricated contacts are used. */
-    touch_reset();
-    if (!goodix_probe(true)) {
-        printf("Pong touch: controller did not resume after reset; SKIP\n");
-        thread_terminate(current_thread());return;
+    bool ready = false;
+    const uint8_t clear = 0;
+    for (unsigned attempt = 0; attempt < 5 && !ready; ++attempt) {
+        if (attempt) {
+            printf("Pong touch: retrying Goodix init (%u/5)\n", attempt + 1);
+            sleep_ms(500);
+        }
+        if (!bring_up()) continue;
+        /* A readable firmware identity does not mean the controller is scanning:
+         * Android/REC may leave it in sleep or gesture mode. Pong's vendor
+         * brl_resume() resets this already identified Berlin controller. Resume
+         * before publishing input, and require the real firmware/report ABI again.
+         * No firmware upload or fabricated contacts are used. */
+        touch_reset();
+        if (!goodix_probe(true)) {
+            printf("Pong touch: controller did not resume after reset (attempt %u/5)\n", attempt + 1);
+            continue;
+        }
+        if (!goodix_write(touch_address, &clear, 1)) {
+            printf("Pong touch: cannot acknowledge resumed report (attempt %u/5)\n", attempt + 1);
+            continue;
+        }
+        ready = true;
     }
-    const uint8_t clear=0;
-    if (!goodix_write(touch_address,&clear,1)) {
-        printf("Pong touch: cannot acknowledge resumed report; SKIP\n");
+    if (!ready) {
+        printf("Pong touch: Goodix initialization failed after 5 attempts; normal UI boot continues\n");
         thread_terminate(current_thread());return;
     }
     pong_input_source_ready(0);
