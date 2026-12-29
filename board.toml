@@ -91,6 +91,7 @@ root_policies = "{tree}/build/pong-source-storage/root-policies.bin"
 [payload.adt]
 chip_id = "6050"
 unique_chip_id = "required"
+auto_serial = true
 owned_memory_size = "0x280000000"
 owned_memory_excluded_ranges = 64
 owned_memory_outside_ranges = 64
