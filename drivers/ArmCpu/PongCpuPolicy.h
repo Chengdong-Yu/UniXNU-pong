@@ -161,7 +161,7 @@ static void worker(void *,wait_result_t)
     uint64_t stamp=mach_absolute_time();
     uint64_t boostSpan=0,frameSpan=0,boostEnd=0,frameEnd=0;
     const bool benchMode=(mode==3);
-    unsigned boostMs=benchMode?100u:2000u,frameMs=benchMode?80u:600u,framePct=benchMode?30u:95u,hispeedPm=benchMode?180u:350u;
+    unsigned boostMs=benchMode?400u:2000u,frameMs=benchMode?250u:600u,framePct=benchMode?60u:95u,hispeedPm=benchMode?200u:350u;
     unsigned d1CapKhz=0;PE_parse_boot_argn("pong_d1_cap_khz",&d1CapKhz,sizeof d1CapKhz);
     PE_parse_boot_argn("pong_cpu_boost_ms",&boostMs,sizeof boostMs);
     PE_parse_boot_argn("pong_cpu_frame_ms",&frameMs,sizeof frameMs);
@@ -229,8 +229,8 @@ static void worker(void *,wait_result_t)
             const unsigned top=highest(d);if(top>=40)continue;
             uint64_t requested=0;
             if(benchMode) {
-                const unsigned hi=(di==0?220u:(di==1?250u:150u));
-                const unsigned lo=(di==0?120u:(di==1?180u:80u));
+                const unsigned hi=(di==0?180u:(di==1?200u:100u));
+                const unsigned lo=(di==0?80u:(di==1?100u:50u));
                 if(load>=hi) {
                     requested=d.khz[top];d.quiet=0;
                 } else if(load<lo) {
@@ -267,7 +267,7 @@ static void worker(void *,wait_result_t)
             if(panelOff)selected=lowest(d);
             if(selected==40){d.down=0;continue;}
             if(selected==current){d.down=0;request(d,selected);continue;}
-            const unsigned downWait=benchMode?(di==2?3u:2u):(inBoost?10u:6u);
+            const unsigned downWait=benchMode?(di==2?12u:8u):(inBoost?10u:6u);
             if(d.khz[selected]<freq && ++d.down<downWait)continue;
             d.down=0;
             if(logs<10) {
@@ -280,7 +280,7 @@ static void worker(void *,wait_result_t)
         wasActive=inBoost || inFrame || maxLoad>=100;
         if(l3_regs && (l3_regs[0]&1)) {
             const unsigned wantL3=(panelOff)?0u:
-                benchMode?(maxLoad>=120?l3_level:(maxLoad>=40?l3_mid:0u)):
+                benchMode?((inBoost || inFrame || maxLoad>=100)?l3_level:(maxLoad>=40?l3_mid:0u)):
                 ((inBoost || inFrame || maxLoad>=180)?l3_level:(maxLoad>=60)?l3_mid:0u);
             setL3(wantL3);
         }

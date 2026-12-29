@@ -60,7 +60,7 @@ static void worker(void *,wait_result_t) {
     }
     uint64_t lastBusy=0;
     if(!busyTicks(lastBusy)){IOLog("Pong GPU DCVS: SKIP counter read failed\n");stop();}
-    unsigned span=1,boostMs=150,floorPct=20,activePct=100,idleMs=100;
+    unsigned span=1,boostMs=400,floorPct=40,activePct=100,idleMs=1000;
     PE_parse_boot_argn("pong_gpu_dcvs_span",&span,sizeof span);
     PE_parse_boot_argn("pong_gpu_boost_ms",&boostMs,sizeof boostMs);
     PE_parse_boot_argn("pong_gpu_floor_pct",&floorPct,sizeof floorPct);
