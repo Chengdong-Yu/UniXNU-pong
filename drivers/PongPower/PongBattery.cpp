@@ -28,6 +28,8 @@ extern "C" {
 
 extern "C" ShengAdspChannel *sheng_adsp_channel(const char *, uint32_t, uint32_t, int, const ShengAdspClient *, void *) __attribute__((weak_import));
 extern "C" int sheng_adsp_send(ShengAdspChannel *, const void *, uint32_t) __attribute__((weak_import));
+extern "C" int pong_usb_ucsi_pd_summary(uint32_t *neg_mv, uint32_t *neg_ma, uint32_t *neg_mw,
+                                        uint32_t *max_mw, int *is_pps) __attribute__((weak_import));
 // [0] stage (1 class up, 2 channel registered, 3 channel up, 4 published; negative: the step that failed), [1] percent, [2] mV,
 // [3] mA, [4] temperature (raw), [5] flags (bit 0 present, 1 external, 2 charging, 3 full, 4 notifications enabled), [6] refresh
 // cycles, [7] answers, [8] timeouts | errors << 16, [9] notifications, [10] USB type (raw), [11] full mAh, [12] design mAh,
@@ -76,6 +78,7 @@ class PongBattery : public IOPMPowerSource {
     bool external = false, sourceCandidate = false, charging = false, full = false;
     unsigned sourceConfirmations = 0;
     uint32_t lastPowerFlags = ~0u;
+    uint64_t lastAdapterKey = ~0ull;
     uint32_t refreshes = 0;
     ShengBattmgr bm;
     ShengAdspChannel *channel = nullptr;
@@ -200,6 +203,20 @@ class PongBattery : public IOPMPowerSource {
         if (s.raw_mah > 0) number("AppleRawCurrentCapacity", s.raw_mah);
         if (s.full_mah > 0) {number("AppleRawMaxCapacity", s.full_mah); number("NominalChargeCapacity", s.full_mah);}
         if (s.design_mah > 0) number("DesignCapacity", s.design_mah);
+        uint32_t pdNegMv = 0, pdNegMa = 0, pdNegMw = 0, pdMaxMw = 0;
+        int pdIsPps = 0;
+        const bool havePd = s.external && pong_usb_ucsi_pd_summary &&
+            pong_usb_ucsi_pd_summary(&pdNegMv, &pdNegMa, &pdNegMw, &pdMaxMw, &pdIsPps) != 0;
+        if (havePd) {
+            s.adapter_family = 0xe000400au;  // kIOPSFamilyCode USB PD
+            if (pdNegMv && pdNegMa) {
+                s.adapter_mv = (int)pdNegMv;
+                s.adapter_ma = (int)pdNegMa;
+            }
+            const uint32_t pdWatts = pdNegMw ? (pdNegMw + 500u) / 1000u
+                                             : (pdMaxMw ? (pdMaxMw + 500u) / 1000u : 0u);
+            if ((int)pdWatts > s.adapter_watts) s.adapter_watts = (int)pdWatts;
+        }
         OSDictionary *adapter = OSDictionary::withCapacity(5);
         if (adapter) {
             OSNumber *family = OSNumber::withNumber(s.adapter_family, 32);
@@ -227,6 +244,23 @@ class PongBattery : public IOPMPowerSource {
             lastPowerFlags=powerFlags;
             IOLog("PongBattery: source update external=%d charging=%d full=%d USB online=%d VBUS=%dmV status=%d subscribed=%u\n",
                 s.external,s.charging,s.fully_charged,native_charger_stats[0],native_charger_stats[6],native_charger_stats[8],unsigned(bm.enabled));
+        }
+        const uint64_t adapterKey = s.external
+            ? (uint64_t(s.adapter_family) << 32) |
+              (uint64_t(uint32_t(native_charger_stats[2] & 0xff)) << 20) |
+              (uint64_t(uint32_t(pdIsPps & 1)) << 19) |
+              (uint64_t(uint32_t(s.adapter_watts) & 0x3ffu) << 8) |
+              uint64_t(havePd ? 1u : 0u)
+            : 0ull;
+        if (s.external && adapterKey != lastAdapterKey) {
+            lastAdapterKey = adapterKey;
+            IOLog("PongBattery: charger family=%#x usbType=%d adapType=%d icl=%dmA max=%dmA vbus=%dmV ibus=%dmA watts=%dW pd=%d pps=%d\n",
+                  s.adapter_family, native_charger_stats[1], native_charger_stats[2],
+                  native_charger_stats[4], native_charger_stats[5],
+                  native_charger_stats[6], native_charger_stats[7],
+                  s.adapter_watts, int(havePd), pdIsPps);
+        } else if (!s.external) {
+            lastAdapterKey = 0ull;
         }
         if (!published && !s.charge_known) return;  // no charge reading yet: 0 % would read as an empty battery
         if (!published) {
