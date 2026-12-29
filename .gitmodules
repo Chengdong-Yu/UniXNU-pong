@@ -1,0 +1,3 @@
+[submodule "cellular"]
+	path = cellular
+	url = https://github.com/Chengdong-Yu/UniXNU-Cellular.git

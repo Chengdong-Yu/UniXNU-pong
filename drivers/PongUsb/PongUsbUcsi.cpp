@@ -1,11 +1,14 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent
  * Pong PMIC_RTR_ADSP_APPS UCSI bridge backed by upstream QcomDwc3 QcomUcsi.h:
  * CCI_BUSY grace + CANCEL, GET_ERROR_STATUS, GET_CONNECTOR_CAP, supported_ntfy,
- * strict ACK_CC/ACK_CI separation, and PPM_RESET recovery.
+ * strict ACK_CC/ACK_CI separation, PPM_RESET recovery, and standard USB PD 3.0 /
+ * PPS source PDO + RDO discovery (PongUsbPd.h).
  */
 #include "PongUsbUcsi.h"
 #include "QcomUcsi.h"
 #include <IOKit/IOLib.h>
+#include <libkern/libkern.h>
+#include <pexpert/pexpert.h>
 #include <string.h>
 
 extern "C" {
@@ -28,10 +31,14 @@ constexpr uint32_t kBattmgrOwner = 32778u;
 ShengAdspClient battmgrClient;
 void *battmgrContext;
 bool online;
+bool pdEnabled = true;
 int lastState = -1;
 uint32_t lastStatus = UINT32_MAX;
 uint32_t lastErrors = 0;
 uint32_t lastRecoveries = 0;
+uint32_t lastPdGen = UINT32_MAX;
+bool lastPdUnsupported = false;
+bool lastPdActive = false;
 uint64_t nextTick = 0;
 uint64_t nextStatusPoll = 0;
 PongUsbRole lastRole = PongUsbRole::Unknown;
@@ -53,16 +60,62 @@ PongUsbRole currentRoleLocked()
     return PongUsbRole::Detached;
 }
 
+void buildPdInfoLocked(PongUsbPdInfo *out)
+{
+    const bool pdSink = ucsi.status_valid && ucsi.connected &&
+                        ucsi.power_op_mode == kUcsiPwrOpModePd && ucsi.power_dir == 0u;
+    pong_usb_pd_decode_info(pdSink, ucsi.pd_rdo, ucsi.pd_pwr_status,
+                            ucsi.pd_pdos, ucsi.pd_pdo_count,
+                            ucsi.pd_pdos_valid != 0u, ucsi.pd_pdos_unsupported != 0u, out);
+}
+
+void logPdPdosLocked(const PongUsbPdInfo &pd)
+{
+    if (!pd.pdos_valid || pd.pdo_count == 0u) return;
+    char buf[192];
+    int pos = 0;
+    for (uint8_t i = 0u; i < pd.pdo_count && pos < int(sizeof(buf) - 16); ++i) {
+        const PongUsbPdo &p = pd.pdos[i];
+        int n = 0;
+        if (p.kind == kPongPdoFixed) {
+            n = snprintf(buf + pos, sizeof(buf) - pos, "%sF%u.%uV/%u.%02uA",
+                         i ? " " : "", p.max_mv / 1000u, (p.max_mv % 1000u) / 100u,
+                         p.max_ma / 1000u, (p.max_ma % 1000u) / 10u);
+        } else if (p.kind == kPongPdoPps) {
+            n = snprintf(buf + pos, sizeof(buf) - pos, "%sPPS%u.%u-%u.%uV/%u.%02uA%s",
+                         i ? " " : "", p.min_mv / 1000u, (p.min_mv % 1000u) / 100u,
+                         p.max_mv / 1000u, (p.max_mv % 1000u) / 100u,
+                         p.max_ma / 1000u, (p.max_ma % 1000u) / 10u,
+                         p.pps_power_limited ? "*" : "");
+        } else if (p.kind == kPongPdoVariable) {
+            n = snprintf(buf + pos, sizeof(buf) - pos, "%sV%u.%u-%u.%uV/%u.%02uA",
+                         i ? " " : "", p.min_mv / 1000u, (p.min_mv % 1000u) / 100u,
+                         p.max_mv / 1000u, (p.max_mv % 1000u) / 100u,
+                         p.max_ma / 1000u, (p.max_ma % 1000u) / 10u);
+        } else if (p.kind == kPongPdoBattery) {
+            n = snprintf(buf + pos, sizeof(buf) - pos, "%sB%u.%u-%u.%uV/%u.%uW",
+                         i ? " " : "", p.min_mv / 1000u, (p.min_mv % 1000u) / 100u,
+                         p.max_mv / 1000u, (p.max_mv % 1000u) / 100u,
+                         p.max_mw / 1000u, (p.max_mw % 1000u) / 100u);
+        } else {
+            n = snprintf(buf + pos, sizeof(buf) - pos, "%sAPDO(%#x)", i ? " " : "", p.raw);
+        }
+        if (n > 0) pos += (pos + n < int(sizeof(buf))) ? n : int(sizeof(buf) - 1 - pos);
+    }
+    buf[pos] = '\0';
+    IOLog("Pong USB PD: source PDOs(%u): %s\n", unsigned(pd.pdo_count), buf);
+}
+
 void logTransitionLocked()
 {
     if (ucsi.state != lastState) {
         if (ucsi.state == kUcsiReady && lastState != kUcsiReady && lastState != kUcsiAskStatus &&
             lastState != kUcsiAckStatus && lastState != kUcsiIndRead && lastState != kUcsiGetCamSup &&
             lastState != kUcsiAckCamSup && lastState != kUcsiAckChangeSent && lastState != kUcsiAskPostStatus &&
-            lastState != kUcsiAckPostStatus) {
-            IOLog("Pong USB: UCSI ready v=%#x connectors=%u features=%#x ntfy=%#llx\n",
+            lastState != kUcsiAckPostStatus && lastState != kUcsiGetPdos && lastState != kUcsiAckGetPdos) {
+            IOLog("Pong USB: UCSI ready v=%#x connectors=%u features=%#x ntfy=%#llx pd=%u\n",
                   ucsi.version, unsigned(ucsi.num_connectors), unsigned(ucsi.features),
-                  static_cast<unsigned long long>(ucsi.ntfy_mask));
+                  static_cast<unsigned long long>(ucsi.ntfy_mask), unsigned(pdEnabled));
         } else if (ucsi.state == kUcsiFailed) {
             IOLog("Pong USB: UCSI failed CCI=%#x errors=%u recoveries=%u last_err=%#x\n",
                   ucsi.cci, ucsi.errors, ucsi.recoveries, unsigned(ucsi.last_err_status));
@@ -78,10 +131,35 @@ void logTransitionLocked()
     if (ucsi.status_valid) {
         const auto role = currentRoleLocked();
         if (role != lastRole || ucsi.status != lastStatus) {
-            IOLog("Pong USB: connector status=%#x role=%u (0=unknown 1=detached 2=device 3=host)\n",
-                  ucsi.status, unsigned(role));
+            IOLog("Pong USB: connector status=%#x role=%u (0=unknown 1=detached 2=device 3=host) pwr_mode=%u dir=%u\n",
+                  ucsi.status, unsigned(role), unsigned(ucsi.power_op_mode), unsigned(ucsi.power_dir));
             lastRole = role;
             lastStatus = ucsi.status;
+        }
+    }
+    if (ucsi.pd_pdos_unsupported && !lastPdUnsupported) {
+        lastPdUnsupported = true;
+        IOLog("Pong USB PD: GET_PDOS not supported by PPM (v=%#x features=%#x), using RDO/BattMgr\n",
+              ucsi.version, unsigned(ucsi.features));
+    }
+    if (ucsi.pd_contract_gen != lastPdGen) {
+        lastPdGen = ucsi.pd_contract_gen;
+        PongUsbPdInfo pd;
+        buildPdInfoLocked(&pd);
+        if (pd.active) {
+            lastPdActive = true;
+            IOLog("Pong USB PD: sink rdo=%#x pos=%u neg=%umV/%umA (%u.%uW) pps=%u pdos=%u max=%umV/%umA (%u.%uW) bc=%u lim=%u\n",
+                  pd.rdo, pd.rdo_pos, pd.neg_mv, pd.neg_ma,
+                  pd.neg_mw / 1000u, (pd.neg_mw % 1000u) / 100u,
+                  unsigned(pd.is_pps), unsigned(pd.pdo_count),
+                  pd.max_mv, pd.max_ma,
+                  pd.max_mw / 1000u, (pd.max_mw % 1000u) / 100u,
+                  unsigned(pd.bc_status), unsigned(pd.cap_limit));
+            logPdPdosLocked(pd);
+        } else if (lastPdActive) {
+            lastPdActive = false;
+            IOLog("Pong USB PD: contract cleared (mode=%u dir=%u)\n",
+                  unsigned(ucsi.power_op_mode), unsigned(ucsi.power_dir));
         }
     }
 }
@@ -97,6 +175,9 @@ void state(void *, int up)
     lastState = -1;
     lastStatus = UINT32_MAX;
     lastErrors = lastRecoveries = 0;
+    lastPdGen = UINT32_MAX;
+    lastPdUnsupported = false;
+    lastPdActive = false;
     lastRole = PongUsbRole::Unknown;
     nextTick = nextStatusPoll = 0;
     bmCb = battmgrClient;
@@ -180,8 +261,35 @@ extern "C" void pong_pmic_glink_register_battmgr(const ShengAdspClient *client, 
     if (isUp && client->state) client->state(context, 1);
 }
 
+bool pong_usb_ucsi_pd_info(PongUsbPdInfo *out)
+{
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    if (!lock) return false;
+    IOLockLock(lock);
+    if (online) buildPdInfoLocked(out);
+    IOLockUnlock(lock);
+    return out->active != 0u;
+}
+
+extern "C" int pong_usb_ucsi_pd_summary(uint32_t *neg_mv, uint32_t *neg_ma, uint32_t *neg_mw,
+                                        uint32_t *max_mw, int *is_pps)
+{
+    PongUsbPdInfo pd;
+    if (!pong_usb_ucsi_pd_info(&pd)) return 0;
+    if (neg_mv) *neg_mv = pd.neg_mv;
+    if (neg_ma) *neg_ma = pd.neg_ma;
+    if (neg_mw) *neg_mw = pd.neg_mw;
+    if (max_mw) *max_mw = pd.max_mw;
+    if (is_pps) *is_pps = pd.is_pps ? 1 : 0;
+    return 1;
+}
+
 bool pong_usb_ucsi_start()
 {
+    unsigned pdArg = 1u;
+    PE_parse_boot_argn("pong_usb_pd", &pdArg, sizeof(pdArg));
+    pdEnabled = pdArg != 0u;
     lock = IOLockAlloc();
     if (!lock) return false;
     sheng_adsp_probe();
@@ -211,9 +319,13 @@ PongUsbRole pong_usb_ucsi_poll(uint64_t now, PongUsbPowerStatus *power)
         if (ucsi.polling && now >= nextTick) {
             outLen = ucsi_tick(&ucsi, out);
             nextTick = now + kUcsiPollMs;
-        } else if (ucsi.state == kUcsiReady && !ucsi.polling && !ucsi.change_pending && now >= nextStatusPoll) {
-            nextStatusPoll = now + 1000;
-            outLen = ucsi_command(&ucsi, kUcsiAskStatus, out, kUcsiStatus);
+        } else if (ucsi.state == kUcsiReady && !ucsi.polling && !ucsi.change_pending) {
+            if (now >= nextStatusPoll) {
+                nextStatusPoll = now + 1000;
+                outLen = ucsi_command(&ucsi, kUcsiAskStatus, out, kUcsiStatus);
+            } else if (pdEnabled && ucsi_pd_query_needed(&ucsi)) {
+                outLen = ucsi_request_pdos(&ucsi, out);
+            }
         }
         logTransitionLocked();
         observed = currentRoleLocked();

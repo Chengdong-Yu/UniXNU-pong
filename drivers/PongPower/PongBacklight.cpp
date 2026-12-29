@@ -21,6 +21,8 @@
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void PongBacklightStaticInit(void) __asm__("__GLOBAL__sub_I_PongBacklight.cpp");
+extern "C" void pong_proled_glyph_start(IOService *display) __attribute__((weak_import));
+extern "C" void pong_proled_glyph_screen_level(uint32_t level, uint32_t max_level, bool dark) __attribute__((weak_import));
 class PongBacklight;
 
 namespace {
@@ -519,6 +521,7 @@ public:
         __atomic_store_n(&savedUserLevel, target, __ATOMIC_RELEASE);
         __atomic_store_n(&request, (1ULL << 63) | ((uint64_t)target << 16) | effMs, __ATOMIC_RELEASE);
         publishLevel(target);
+        if (pong_proled_glyph_screen_level) pong_proled_glyph_screen_level(target, board.maximum, dark != 0);
         timer->setTimeoutUS(1); // caller never waits on DSI or the work-loop gate
         return kIOReturnSuccess;
     }
@@ -532,6 +535,8 @@ public:
             const uint32_t restore = __atomic_load_n(&savedUserLevel, __ATOMIC_ACQUIRE);
             if (restore) __atomic_store_n(&request, (1ULL << 63) | ((uint64_t)restore << 16), __ATOMIC_RELEASE);
         }
+        if (pong_proled_glyph_screen_level)
+            pong_proled_glyph_screen_level(isDark ? 0u : __atomic_load_n(&savedUserLevel, __ATOMIC_ACQUIRE), board.maximum, isDark);
         timer->setTimeoutUS(1);
     }
     void free() override {
@@ -579,6 +584,7 @@ extern "C" void pong_backlight_start(IOService *display) {
         service->release(); return;
     }
     backlight = service; // the service and hardware handoff persist until reboot
+    if (pong_proled_glyph_start) pong_proled_glyph_start(display);
 }
 
 extern "C" void pong_backlight_set_dark(bool dark) {

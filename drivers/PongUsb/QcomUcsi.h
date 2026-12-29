@@ -52,6 +52,7 @@ static const uint64_t
     kUcsiCmdGetConnCap = 0x07ull,
     kUcsiCmdGetAltModes = 0x0cull,
     kUcsiCmdGetCamSup = 0x0dull,
+    kUcsiCmdGetPdos = 0x10ull,
     kUcsiStatus = 0x12ull | (1ull << 16),
     kUcsiGetErrorStatus = 0x13ull,
     kUcsiAckCommand = 0x04ull | (1ull << 17),
@@ -93,11 +94,21 @@ enum QcomUcsiState {
     kUcsiAskPostStatus,
     kUcsiAckPostStatus,
     kUcsiGetErrStatus,
-    kUcsiAckErrStatus
+    kUcsiAckErrStatus,
+    kUcsiGetPdos,
+    kUcsiAckGetPdos
 };
 enum {kUcsiPartnerDfp = 1, kUcsiPartnerUfp = 2, kUcsiPartnerCableUfp = 4};
 enum {kUcsiPwrOpModePd = 3};
-enum {kUcsiPollMs = 20, kUcsiPollsPerCommand = 250, kUcsiBusyGracePolls = 150, kUcsiMaxRecoveries = 3};
+enum : uint16_t {
+    kUcsiChangePwrOpMode = 1u << 2,
+    kUcsiChangePdos = 1u << 5,
+    kUcsiChangePwrLevel = 1u << 6,
+    kUcsiChangePdReset = 1u << 7,
+    kUcsiChangePartner = 1u << 11,
+    kUcsiChangeConnect = 1u << 14
+};
+enum {kUcsiPollMs = 20, kUcsiPollsPerCommand = 250, kUcsiBusyGracePolls = 150, kUcsiMaxRecoveries = 3, kUcsiPdMaxErrors = 2};
 struct QcomUcsi {
     int state;
     uint32_t buffer_bytes, version, cci, status, polls, polling, changes, errors, connection_generation;
@@ -115,6 +126,10 @@ struct QcomUcsi {
     uint16_t init_alt_svid, last_err_status;
     int cmd_had_error, cmd_need_err_status, ready, cancel_next_state, err_resume_state;
     uint32_t busy_polls, recoveries;
+    /* Standard USB PD sink contract & partner Source PDO discovery via GET_PDOS (0x10) */
+    uint32_t pd_rdo, pd_pdos[7], pd_queried_gen, pd_queried_rdo, pd_contract_gen;
+    uint8_t pd_pwr_status, pd_pdo_count, pd_pdo_offset, pd_pdo_req;
+    uint8_t pd_pdos_valid, pd_pdos_unsupported, pd_query_needed, pd_fetch_more, pd_errors;
 };
 static inline void ucsi_put32(uint8_t *p, uint32_t v) {p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);}
 static inline uint32_t ucsi_get32(const uint8_t *p) {return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;}
@@ -173,6 +188,28 @@ static inline uint32_t ucsi_read_error_status(struct QcomUcsi *u, int resume_sta
     u->err_resume_state = resume_state;
     return ucsi_command(u, kUcsiGetErrStatus, out, kUcsiGetErrorStatus);
 }
+static inline uint64_t ucsi_get_pdos_cmd(uint8_t conn, uint8_t offset, uint8_t count) {
+    /* UCSI GET_PDOS (0x10): bits 22:16 conn, bit 23 partner=1, bits 31:24 offset,
+     * bits 33:32 num_pdos-1, bit 34 src=1, bits 36:35 type=0 (current supported). */
+    return kUcsiCmdGetPdos |
+           ((uint64_t)conn << 16) |
+           (1ull << 23) |
+           ((uint64_t)offset << 24) |
+           ((uint64_t)(count - 1u) << 32) |
+           (1ull << 34);
+}
+static inline void ucsi_pd_clear_contract(struct QcomUcsi *u) {
+    u->pd_rdo = 0u;
+    u->pd_pwr_status = 0u;
+    memset(u->pd_pdos, 0, sizeof(u->pd_pdos));
+    u->pd_pdo_count = 0u;
+    u->pd_pdo_offset = 0u;
+    u->pd_pdo_req = 0u;
+    u->pd_pdos_valid = 0u;
+    u->pd_query_needed = 0u;
+    u->pd_fetch_more = 0u;
+    u->pd_errors = 0u;
+}
 static inline void ucsi_apply_conn_status(struct QcomUcsi *u, uint32_t status) {
     /* UCSI_CONSTAT: change_connect bit 14, opmode bits 18:16, connected bit 19,
      * power_dir bit 20, partner flag USB bit 21, partner type bits 31:29. */
@@ -193,6 +230,43 @@ static inline void ucsi_apply_conn_status(struct QcomUcsi *u, uint32_t status) {
     u->status_valid = 1;
     if (!u->connected || u->partner != kUcsiPartnerDfp) u->usb_host_attached = 0;
     if (!u->connected) {u->data_host_requested = 0; u->data_host_error = 0;}
+}
+static inline void ucsi_apply_conn_status_ex(struct QcomUcsi *u, uint32_t status, uint32_t rdo, uint8_t pwr_status) {
+    const uint32_t prev_gen = u->connection_generation;
+    const uint8_t prev_op = u->power_op_mode;
+    const uint8_t prev_dir = u->power_dir;
+    ucsi_apply_conn_status(u, status);
+    const uint16_t chg = (uint16_t)(status & 0xffffu);
+    if (!u->connected || u->power_op_mode != kUcsiPwrOpModePd) {
+        if (u->pd_rdo || u->pd_pdos_valid || u->pd_pdo_count || prev_op == kUcsiPwrOpModePd)
+            u->pd_contract_gen++;
+        ucsi_pd_clear_contract(u);
+        return;
+    }
+    const bool new_gen = (u->connection_generation != prev_gen);
+    const bool role_chg = (prev_op != u->power_op_mode || prev_dir != u->power_dir);
+    const bool pd_chg = (chg & (kUcsiChangePwrOpMode | kUcsiChangePdos | kUcsiChangePwrLevel |
+                                kUcsiChangePdReset | kUcsiChangePartner | kUcsiChangeConnect)) != 0u;
+    if (new_gen) {
+        u->pd_errors = 0u;
+        memset(u->pd_pdos, 0, sizeof(u->pd_pdos));
+        u->pd_pdo_count = 0u;
+        u->pd_pdos_valid = 0u;
+    }
+    if (new_gen || role_chg || pd_chg || rdo != u->pd_rdo || pwr_status != u->pd_pwr_status) {
+        u->pd_rdo = rdo;
+        u->pd_pwr_status = pwr_status;
+        u->pd_contract_gen++;
+    }
+    if (u->power_dir == 0u && !u->pd_pdos_unsupported && u->pd_errors < kUcsiPdMaxErrors) {
+        if (!u->pd_pdos_valid || u->pd_queried_gen != u->connection_generation ||
+            u->pd_queried_rdo != rdo ||
+            (chg & (kUcsiChangePdos | kUcsiChangePdReset | kUcsiChangePwrOpMode | kUcsiChangePartner))) {
+            u->pd_query_needed = 1u;
+        }
+    } else if (u->power_dir != 0u) {
+        u->pd_query_needed = 0u;
+    }
 }
 static inline uint32_t ucsi_after_cancel_or_err(struct QcomUcsi *u, int state, uint8_t *out) {
     switch (state) {
@@ -230,6 +304,15 @@ static inline uint32_t ucsi_after_cancel_or_err(struct QcomUcsi *u, int state, u
         u->state = kUcsiReady; u->polling = 0; return 0;
     case kUcsiAskPostStatus:
         u->post_loops = 0;
+        u->state = kUcsiReady; u->polling = 0; return 0;
+    case kUcsiGetPdos:
+        if (u->pd_pdo_offset == 0u && u->pd_pdo_count == 0u && u->pd_errors == 0u)
+            u->pd_errors++;
+        if (u->pd_pdo_count > 0u) u->pd_pdos_valid = 1u;
+        u->pd_fetch_more = 0u;
+        u->pd_queried_gen = u->connection_generation;
+        u->pd_queried_rdo = u->pd_rdo;
+        u->pd_contract_gen++;
         u->state = kUcsiReady; u->polling = 0; return 0;
     case kUcsiGetErrStatus:
         return ucsi_after_cancel_or_err(u, u->err_resume_state, out);
@@ -360,7 +443,7 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
     case kUcsiGetInitStatus:
         if (cci & (kUcsiCciCommandComplete | kUcsiCciError | kUcsiCciNotSupported)) {
             if (cci & (kUcsiCciError | kUcsiCciNotSupported)) u->errors++;
-            else if (u->init_conn_idx == 1u) ucsi_apply_conn_status(u, ucsi_get32(mi));
+            else if (u->init_conn_idx == 1u) ucsi_apply_conn_status_ex(u, ucsi_get32(mi), ucsi_get32(mi + 4), mi[8]);
             return ucsi_ack_after_cmd(u, kUcsiAckInitStatus, cci, out);
         }
         break;
@@ -426,7 +509,7 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
             return ucsi_ack_after_cmd(u, kUcsiAckStatus, cci, out);
         }
         if (cci & kUcsiCciCommandComplete) {
-            if (u->active_conn == 1u) ucsi_apply_conn_status(u, ucsi_get32(mi));
+            if (u->active_conn == 1u) ucsi_apply_conn_status_ex(u, ucsi_get32(mi), ucsi_get32(mi + 4), mi[8]);
             return ucsi_ack_after_cmd(u, kUcsiAckStatus, cci, out);
         }
         break;
@@ -488,7 +571,7 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
         }
         if (cci & kUcsiCciCommandComplete) {
             const uint32_t st = ucsi_get32(mi);
-            if (u->active_conn == 1u) ucsi_apply_conn_status(u, st);
+            if (u->active_conn == 1u) ucsi_apply_conn_status_ex(u, st, ucsi_get32(mi + 4), mi[8]);
             u->post_change_pending = ((st & 0xffffu) != 0u) ? 1u : 0u;
             return ucsi_ack_after_cmd(u, kUcsiAckPostStatus, cci, out);
         }
@@ -543,6 +626,70 @@ static inline uint32_t ucsi_advance(struct QcomUcsi *u, uint8_t *out, const uint
             return ucsi_command(u, kUcsiAskStatus, out, kUcsiStatus);
         }
         break;
+    case kUcsiGetPdos:
+        if (cci & kUcsiCciNotSupported) {
+            u->pd_fetch_more = 0u;
+            if (u->pd_pdo_offset == 0u) u->pd_pdos_unsupported = 1u;
+            return ucsi_ack_after_cmd(u, kUcsiAckGetPdos, cci, out);
+        }
+        if (cci & kUcsiCciError) {
+            u->pd_fetch_more = 0u;
+            if (u->pd_pdo_offset == 0u && u->pd_errors < kUcsiPdMaxErrors) u->pd_errors++;
+            return ucsi_ack_after_cmd(u, kUcsiAckGetPdos, cci, out);
+        }
+        if (cci & kUcsiCciCommandComplete) {
+            const uint32_t data_len = (cci >> 8) & 0xffu;
+            const uint8_t limit = u->pd_pdo_req;
+            uint8_t got = 0u;
+            if (data_len >= 4u) {
+                uint32_t n = data_len / 4u;
+                if (n > limit) n = limit;
+                for (uint32_t i = 0u; i < n; ++i) {
+                    const uint32_t pdo = ucsi_get32(mi + i * 4u);
+                    if (!pdo) break;
+                    if (u->pd_pdo_offset + got < 7u) u->pd_pdos[u->pd_pdo_offset + got] = pdo;
+                    got++;
+                }
+            } else if (data_len == 0u) {
+                for (uint32_t i = 0u; i < limit; ++i) {
+                    const uint32_t pdo = ucsi_get32(mi + i * 4u);
+                    if (!pdo) break;
+                    if (u->pd_pdo_offset + got < 7u) u->pd_pdos[u->pd_pdo_offset + got] = pdo;
+                    got++;
+                }
+            }
+            u->pd_pdo_count = (uint8_t)(u->pd_pdo_offset + got);
+            u->pd_fetch_more = (u->pd_pdo_offset == 0u && got == 4u) ? 1u : 0u;
+            return ucsi_ack_after_cmd(u, kUcsiAckGetPdos, cci, out);
+        }
+        break;
+    case kUcsiAckGetPdos:
+        if (cci & kUcsiCciAckComplete) {
+            if (u->cmd_need_err_status) return ucsi_read_error_status(u, kUcsiGetPdos, out);
+            if (u->change_pending) {
+                const uint8_t next_conn = u->pending_conn_change ? u->pending_conn_change : 1u;
+                u->pd_fetch_more = 0u;
+                if (u->pd_pdo_count > 0u) u->pd_pdos_valid = 1u;
+                u->pd_contract_gen++;
+                u->active_conn = next_conn;
+                u->change_pending = 0; u->change_read = 1; u->post_loops = 0;
+                return ucsi_command(u, kUcsiAskStatus, out, 0x12ull | ((uint64_t)next_conn << 16));
+            }
+            if (u->pd_fetch_more && !u->cmd_had_error) {
+                u->pd_fetch_more = 0u;
+                u->pd_pdo_offset = 4u;
+                u->pd_pdo_req = 3u;
+                return ucsi_command(u, kUcsiGetPdos, out, ucsi_get_pdos_cmd(1u, 4u, 3u));
+            }
+            u->pd_fetch_more = 0u;
+            if (u->pd_pdo_count > 0u) u->pd_pdos_valid = 1u;
+            u->pd_queried_gen = u->connection_generation;
+            u->pd_queried_rdo = u->pd_rdo;
+            u->pd_contract_gen++;
+            u->state = kUcsiReady; u->polling = 0;
+            return 0;
+        }
+        break;
     default:
         return 0;
     }
@@ -586,6 +733,24 @@ static inline uint32_t ucsi_tick(struct QcomUcsi *u, uint8_t *out) {
     }
     u->polling = 0;
     return ucsi_read_request(out);
+}
+static inline int ucsi_pd_query_needed(const struct QcomUcsi *u) {
+    return u && u->ready && u->state == kUcsiReady && !u->polling && !u->change_pending &&
+           u->status_valid && u->connected && u->power_op_mode == kUcsiPwrOpModePd &&
+           u->power_dir == 0u && !u->pd_pdos_unsupported && u->pd_query_needed &&
+           u->pd_errors < kUcsiPdMaxErrors;
+}
+static inline uint32_t ucsi_request_pdos(struct QcomUcsi *u, uint8_t *out) {
+    if (!ucsi_pd_query_needed(u)) return 0;
+    u->active_conn = 1u;
+    u->pd_pdo_offset = 0u;
+    u->pd_pdo_req = 4u;
+    u->pd_pdo_count = 0u;
+    u->pd_pdos_valid = 0u;
+    u->pd_query_needed = 0u;
+    u->pd_fetch_more = 0u;
+    memset(u->pd_pdos, 0, sizeof(u->pd_pdos));
+    return ucsi_command(u, kUcsiGetPdos, out, ucsi_get_pdos_cmd(1u, 0u, 4u));
 }
 static inline void ucsi_set_usb_host_attached(struct QcomUcsi *u, int attached) {
     u->usb_host_attached = attached ? 1 : 0;

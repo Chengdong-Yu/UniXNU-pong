@@ -41,7 +41,7 @@ sources = [shared/'QcomRpmh.c']
 sources.extend(power/name for name in (
     'GeniI2c.c', 'QcomGlink.c', 'QcomMdt.c', 'QcomQmp.c', 'QcomSmem.c', 'QcomSmp2p.c', 'PongAdsp.cpp'))
 sources.extend(usb/name for name in ('PongUsbCdc.cpp', 'PongUsbUcsi.cpp', 'PongUsbAdspFirmware.cpp'))
-sources.extend(power/name for name in ('ShengBattmgr.c', 'PongBattery.cpp', 'PongBacklight.cpp', 'ZizhanSlpiPower.c', 'PongSlpi.cpp'))
+sources.extend(power/name for name in ('ShengBattmgr.c', 'PongBattery.cpp', 'PongBacklight.cpp', 'PongAw20036Device.cpp', 'ProledBacklightCompat.cpp', 'ZizhanSlpiPower.c', 'PongSlpi.cpp'))
 out = args.out.resolve() if args.out else tree/'build/pong-macos-cdc'
 out.mkdir(parents=True, exist_ok=True)
 audio_container = os.environ.get('PONG_AUDIO_CONTAINER')
@@ -71,7 +71,7 @@ for source in sources:
                                      flags)
     subprocess.run(command, cwd=record['directory'], check=True)
     target.check_object(destination.read_bytes(), source.name)
-    if source.name in ('PongMacAudioService.cpp', 'PongBattery.cpp', 'PongBacklight.cpp'):
+    if source.name in ('PongMacAudioService.cpp', 'PongBattery.cpp', 'PongBacklight.cpp', 'ProledBacklightCompat.cpp'):
         lazy = destination.with_suffix('.late.o')
         subprocess.run(['llvm-objcopy', '--remove-section=__DATA,__mod_init_func',
                         f'--globalize-symbol=__GLOBAL__sub_I_{source.name}', destination, lazy], check=True)
@@ -82,10 +82,8 @@ pending = archive.with_suffix('.next.a')
 pending.unlink(missing_ok=True)
 subprocess.run(['xcrun', 'ar', 'rcs', pending, *members], check=True)
 pending.replace(archive)
-slpi_fw_dir = os.environ.get('PONG_SLPI_FIRMWARE')
-if slpi_fw_dir:
-    for fw_name in ('PongSlpiFirmware.z', 'PongSensorsSeed.z'):
-        fw_src = Path(slpi_fw_dir) / fw_name
-        if fw_src.is_file():
-            (out / fw_name).write_bytes(fw_src.read_bytes())
+for fw_name in ('PongSlpiFirmware.z', 'PongSensorsSeed.z'):
+    fw_src = Path('/home/desktop/pong-linux-build/slpi-fw-pong') / fw_name
+    if fw_src.is_file():
+        (out / fw_name).write_bytes(fw_src.read_bytes())
 print(f'Built {archive} from {len(members)} arm64e objects')

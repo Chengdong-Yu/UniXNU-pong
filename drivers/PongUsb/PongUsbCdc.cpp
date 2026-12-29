@@ -24,6 +24,9 @@ extern "C" const uint32_t *pong_macos_dpu_front_buffer(void);
 extern "C" void sheng_adsp_probe(void);
 extern "C" void sheng_audio_probe(void) __attribute__((weak_import));
 extern "C" void pong_video_probe(void) __attribute__((weak_import));
+extern "C" bool pong_cellular_macos_start(void) __attribute__((weak_import));
+extern "C" void pong_modem_report(void) __attribute__((weak_import));
+extern "C" void cellular_macos_report(void) __attribute__((weak_import));
 extern "C" void pong_macos_battery_start(void) __attribute__((weak_import));
 extern "C" bool pong_usb_host_start(bool vbusSource);
 extern "C" bool pong_usb_host_root_awake(void);
@@ -99,7 +102,6 @@ static char commandLine[32];
 static unsigned commandLength, rebootPending;
 static bool snapActive, snapTxInFlight;
 static unsigned snapX, snapY, snapW, snapH, snapStep, snapCurY, snapCurX, snapStage;
-static uint32_t snapRem;
 static uint8_t snapRaw[750];
 static uint8_t lineCoding[] = {0,0xc2,1,0,0,0,8};
 static bool lineCodingPending;
@@ -152,12 +154,18 @@ static void dispatchCommand() {
   if(x>=2412)x=0;if(y>=1080)y=0;
   if(x+w>2412)w=2412-x;if(y+h>1080)h=1080-y;
   if(!pong_macos_dpu_front_buffer()){IOLog("Pong CDC: snap unavailable\n");return;}
-  snapX=x;snapY=y;snapW=w;snapH=h;snapStep=step;snapCurX=0;snapCurY=0;snapStage=0;snapRem=0;snapActive=true;
+  snapX=x;snapY=y;snapW=w;snapH=h;snapStep=step;snapCurX=0;snapCurY=0;snapStage=0;snapActive=true;
   return;
  }
  if(!strcmp(commandLine,"help")) {
-  IOLog("Pong CDC: help%s%s\n",serialRebootEnabled?", reboot rec, reboot fastboot":"",
+  IOLog("Pong CDC: help, modem%s%s\n",serialRebootEnabled?", reboot rec, reboot fastboot":"",
         serialKeyboardEnabled?", keyboard, login claim, key MMUU (lowercase hex)":"");
+  return;
+ }
+ if(!strcmp(commandLine,"modem") || !strcmp(commandLine,"cell")) {
+  if(cellular_macos_report)cellular_macos_report();
+  if(pong_modem_report)pong_modem_report();
+  else IOLog("Pong CDC: modem report unavailable\n");
   return;
  }
  if(serialKeyboardEnabled && !strcmp(commandLine,"login claim")) {
@@ -959,6 +967,7 @@ static void worker(void *,wait_result_t) {
    sheng_audio_probe();
   }
   if(pong_video_probe)pong_video_probe();
+  if(pong_cellular_macos_start)(void)pong_cellular_macos_start();
   bool hosting=false;
   bool hostAttempted=false;
   bool hostDeferred=false;
