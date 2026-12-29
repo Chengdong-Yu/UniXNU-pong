@@ -499,8 +499,15 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) { i
     (out / 'lx_rt_pong.c').write_text(runtime)
     common_sources = ['src/nw_crypto.c', 'src/nw_mac80211.c', 'src/nw_net.c', 'src/nw_pci.c',
         'src/nw_qrtr.c', 'src/nw_qrtr_mhi.c', 'src/nw_sta.c', 'shim/src/lx_rt.c', 'shim/src/mhi_hook.c']
+    pci_shim = (shared / 'src/nw_pci.c').read_text()
+    old_mrrs = 'ctl & ~0x7000u'
+    if pci_shim.count(old_mrrs) != 1:
+        raise RuntimeError('nw_pci.c MRRS setting changed')
+    # Match root port (512B) and Sheng default instead of clamping QCA6490 reads to 128B.
+    (out / 'nw_pci_pong.c').write_text(pci_shim.replace(old_mrrs, '(ctl & ~0x7000u) | 0x2000u', 1))
     replacements = {'src/nw_sta.c': out / 'nw_sta_pong.c',
                     'src/nw_mac80211.c': out / 'nw_mac80211_pong.c',
+                    'src/nw_pci.c': out / 'nw_pci_pong.c',
                     'shim/src/lx_rt.c': out / 'lx_rt_pong.c'}
     jobs += [(replacements.get(n, shared / n), out / ('shared_' + Path(n).stem + '.o'), []) for n in common_sources]
     jobs += [(linux / ('drivers/soc/qcom/' + n + '.c'), out / (n + '.o'), []) for n in ('qmi_interface', 'qmi_encdec')]

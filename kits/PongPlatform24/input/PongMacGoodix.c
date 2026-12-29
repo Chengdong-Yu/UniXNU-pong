@@ -140,7 +140,8 @@ static void touch_irq(void *unused) {
 }
 static bool arm_touch_irq(void) {
     uint32_t saved=rd(GPIO_CFG(PIN_INT)+8);
-    uint32_t cfg=(saved&~((7u<<5)|(3u<<2)|(1u<<1)|1u))|(3u<<5)|(1u<<2)|(1u<<4);
+    /* TLMM INTR_CFG[3:2]: 0=level, 1=rising, 2=falling, 3=both (DT goodix,irq-flags=2). */
+    uint32_t cfg=(saved&~((7u<<5)|(3u<<2)|(1u<<1)|1u))|(3u<<5)|(2u<<2)|(1u<<4);
     wr(GPIO_CFG(PIN_INT)+8,cfg);wr(GPIO_CFG(PIN_INT)+12,0);
     int rc=armcpu_spi_share(240,touch_irq,NULL);
     if(rc){wr(GPIO_CFG(PIN_INT)+8,saved);return false;}
@@ -790,31 +791,137 @@ goodix_report(const uint8_t *touches, uint32_t count)
     pong_input_commit(touch_frame_time);
 }
 
+static uint32_t touch_ack_fails, touch_recoveries, touch_consec_bad, touch_consec_zero_low;
+static uint64_t touch_last_ok_ms, touch_last_recover_ms;
+
+static uint64_t
+touch_now_ms(void)
+{
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / NSEC_PER_MSEC;
+}
+
+static bool
+goodix_ack(void)
+{
+	const uint8_t zero = 0;
+	for (unsigned attempt = 0; attempt < 3; ++attempt) {
+		if (goodix_write(touch_address, &zero, 1)) {
+			return true;
+		}
+		sleep_us(200);
+	}
+	touch_ack_fails++;
+	if (touch_ack_fails <= 8 || !(touch_ack_fails & 63u)) {
+		printf("goodix: ACK write failed (total=%u)\n", touch_ack_fails);
+	}
+	return false;
+}
+
+static void
+release_all_contacts(void)
+{
+	const uint64_t now = mach_absolute_time();
+	bool any = false;
+	for (uint32_t id = 0; id < GOODIX_MAX_TOUCHES; id++) {
+		if (contact[id].down) {
+			contact[id].down = false;
+			contact[id].seen = false;
+			pong_input_contact(PONG_TOUCH_UP, id, contact[id].x, contact[id].y, now);
+			any = true;
+		}
+	}
+	if (any) {
+		pong_input_commit(now);
+	}
+}
+
+static bool
+recover_controller(const char *reason)
+{
+	const uint64_t now_ms = touch_now_ms();
+	if (touch_last_recover_ms && now_ms - touch_last_recover_ms < 2000) {
+		return false;
+	}
+	touch_last_recover_ms = now_ms;
+	touch_recoveries++;
+	printf("goodix: recovering controller (%s, #%u, bad=%u, ack_fail=%u)\n",
+	    reason, touch_recoveries, seen.bad, touch_ack_fails);
+	release_all_contacts();
+	touch_reset();
+	bool ok = goodix_probe(false);
+	if (!ok) {
+		(void)io_supply_on();
+		touch_reset();
+		ok = goodix_probe(true);
+	}
+	if (ok) {
+		(void)goodix_ack();
+		touch_consec_bad = 0;
+		touch_consec_zero_low = 0;
+		touch_last_ok_ms = touch_now_ms();
+		if (touch_irq_armed) {
+			wr(GPIO_CFG(PIN_INT) + 12, 0);
+		}
+		__atomic_store_n(&touch_pending, 0, __ATOMIC_RELEASE);
+		printf("goodix: controller recovered (#%u, report=%#x)\n", touch_recoveries, touch_address);
+	} else {
+		printf("goodix: recovery probe failed (#%u)\n", touch_recoveries);
+	}
+	return ok;
+}
+
+static bool
+goodix_health_ok(void)
+{
+	uint8_t fw[28];
+	if (!goodix_read(GOODIX_FW_VERSION, fw, sizeof(fw))) {
+		return false;
+	}
+	return goodix_checksum_ok(fw, sizeof(fw));
+}
+
 /* Read the report if there is one, and tell the chip it has been read. */
 static bool
 goodix_poll(void)
 {
 	static uint8_t report[8 + 8 * GOODIX_MAX_TOUCHES + 2];
 	static unsigned bad;
-	const uint8_t zero = 0;
 	const uint32_t first = 8 + 8 * 2 + 2;           /* the header and two fingers: all there is, most of the time */
 	uint32_t count;
 
     const uint64_t irq_stamp=__atomic_exchange_n(&touch_irq_time,0,__ATOMIC_ACQ_REL);
     touch_frame_time=irq_stamp?irq_stamp:mach_absolute_time();
 	seen.polls++;
-	if (!goodix_read(touch_address, report, first) || report[0] == 0) {
+	if (!goodix_read(touch_address, report, first)) {
+		seen.bad++;
+		touch_consec_bad++;
+		return false;
+	}
+	if (report[0] == 0) {
+		return false;
+	}
+	if (report[0] == 0xff) {
+		seen.bad++;
+		touch_consec_bad++;
 		return false;
 	}
 	seen.reports++;
 	count = report[2] & 0xf;
 	if ((report[0] & GOODIX_STATUS_TOUCH) && count > 2 && count <= GOODIX_MAX_TOUCHES &&
 	    !goodix_read(touch_address + 8, report + 8, 8 * count + 2)) {
+		seen.bad++;
+		touch_consec_bad++;
+		(void)goodix_ack();
 		return false;
 	}
-	goodix_write(touch_address, &zero, 1);
+	if (!goodix_ack()) {
+		touch_consec_bad++;
+	}
 	if (!goodix_checksum_ok(report, 8)) {
 		seen.bad++;
+		touch_consec_bad++;
 		if (bad++ < 8) {
 			printf("goodix: bad report header: %02x %02x %02x %02x %02x %02x %02x %02x\n", report[0], report[1],
 			    report[2], report[3], report[4], report[5], report[6], report[7]);
@@ -823,27 +930,32 @@ goodix_poll(void)
 	}
 	if (report[0] & GOODIX_STATUS_REQUEST) {
 		if ((report[2] & 0xf) == GOODIX_REQUEST_RESET || report[2] == GOODIX_REQUEST_RESET) {
-			printf("goodix: the chip asks to be reset\n");
-			touch_reset();
+			(void)recover_controller("chip-request");
 		}
 		return true;
 	}
 	if (!(report[0] & GOODIX_STATUS_TOUCH)) {
+		touch_consec_bad = 0;
+		touch_last_ok_ms = touch_now_ms();
 		return true;
 	}
 	if (count > GOODIX_MAX_TOUCHES || (count && !goodix_checksum_ok(report + 8, count * 8 + 2))) {
 		seen.bad++;
+		touch_consec_bad++;
 		if (bad++ < 8) {
 			printf("goodix: bad report (%u touches)\n", count);
 		}
 		return false;
 	}
+	touch_consec_bad = 0;
+	touch_consec_zero_low = 0;
+	touch_last_ok_ms = touch_now_ms();
 	goodix_report(report + 8, count);
     uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-touch_frame_time,&ns);
     const uint64_t us=ns/1000;touch_latency_total+=us;if(us>touch_latency_max)touch_latency_max=us;
     ++touch_latency_count;
-    if(touch_latency_count==32u || !(touch_latency_count&255u))printf("Pong touch latency: reports=%u irq=%u spurious=%u read_mean_us=%llu read_max_us=%llu IRQ=%u\n",
-        touch_latency_count,touch_irqs,touch_spurious,touch_latency_total/touch_latency_count,touch_latency_max,touch_irq_armed);
+    if(touch_latency_count==32u || !(touch_latency_count&255u))printf("Pong touch latency: reports=%u irq=%u spurious=%u bad=%u rec=%u read_mean_us=%llu read_max_us=%llu IRQ=%u\n",
+        touch_latency_count,touch_irqs,touch_spurious,seen.bad,touch_recoveries,touch_latency_total/touch_latency_count,touch_latency_max,touch_irq_armed);
     return true;
 }
 
@@ -924,18 +1036,54 @@ touch_thread(__unused void *parameter, __unused wait_result_t result)
         se_phys,PIN_RESET,PIN_INT,max_x,max_y);
     touch_irq_armed=arm_touch_irq();
     printf("Pong touch: IRQ240 GPIO21 falling-edge=%u; bounded polling fallback retained\n",touch_irq_armed);
-    unsigned idle=0;
+    touch_last_ok_ms = touch_now_ms();
+    unsigned idle=0, health_fails=0;
+    uint64_t last_health_ms = touch_last_ok_ms;
     for (;;) {
+        const bool int_low = !gpio_get(PIN_INT);
         const bool pending = __atomic_exchange_n(&touch_pending, 0, __ATOMIC_ACQ_REL) != 0;
-        if (pending || !gpio_get(PIN_INT)) {
+        if (pending || int_low) {
             idle = 0;
+            bool got_any = false;
             for (unsigned burst = 0; burst < 4; ++burst) {
                 if (!goodix_poll()) break;
+                got_any = true;
                 if (!__atomic_exchange_n(&touch_pending, 0, __ATOMIC_ACQ_REL) && gpio_get(PIN_INT)) break;
+            }
+            if (got_any) {
+                touch_consec_zero_low = 0;
+                health_fails = 0;
+            } else if (!gpio_get(PIN_INT)) {
+                touch_consec_zero_low++;
+                if (touch_consec_zero_low == 6) {
+                    (void)goodix_ack();
+                } else if (touch_consec_zero_low >= 50) {
+                    (void)recover_controller("int-stuck-low");
+                }
+                sleep_ms(touch_consec_zero_low >= 6 ? 8 : 1);
+            }
+            if (touch_consec_bad == 6) {
+                (void)goodix_ack();
+            } else if (touch_consec_bad >= 12) {
+                (void)recover_controller("consec-bad");
             }
         } else if (++idle >= 10) {
             idle = 0;
-            (void)goodix_poll();
+            if (goodix_poll()) {
+                health_fails = 0;
+            } else {
+                const uint64_t now_ms = touch_now_ms();
+                if (now_ms - touch_last_ok_ms >= 3000 && now_ms - last_health_ms >= (health_fails ? 50 : 3000)) {
+                    last_health_ms = now_ms;
+                    if (goodix_health_ok()) {
+                        health_fails = 0;
+                        touch_last_ok_ms = now_ms;
+                    } else if (++health_fails >= 2) {
+                        health_fails = 0;
+                        (void)recover_controller("health-timeout");
+                    }
+                }
+            }
         }
         if (!__atomic_load_n(&touch_pending, __ATOMIC_ACQUIRE) && gpio_get(PIN_INT)) {
             touch_wait(touch_irq_armed ? 8 : 2);

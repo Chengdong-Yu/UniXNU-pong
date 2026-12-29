@@ -9,6 +9,7 @@ def adapt(source):
         source = source.replace(old, new)
 
     replace('#define MAX_BSS 48', '#define MAX_BSS 256')
+    replace('sta->max_rx_aggregation_subframes = 8;', 'sta->max_rx_aggregation_subframes = 64;')
     replace('#define IE_MAX 384', '#define IE_MAX 2048')
     replace('if (len < 14 || len > 2000) return -1; if (g_txq_n >= 128) return -2;\n'
             '  struct txq_item *it = lx_plat->alloc(sizeof *it + len); if (!it) return -3; it->len = len; it->next = 0; memcpy(it->data, eth, len);\n'

@@ -44,6 +44,7 @@ extern "C" unsigned nw_wifi_channel_list(unsigned *, unsigned);
 extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" void pong_wifi_wake(void);   // WifiProbe.cpp: the WiFi thread sends the queued frame now
 extern "C" void pong_wifi_get_diag(uint32_t *ticks, uint32_t *phase, uint32_t *irq, uint32_t *wk, uint32_t *msi);
+extern "C" void pong_wifi_get_msi_diag(uint32_t *parf_st, uint32_t *parf_mk, uint32_t *dbi_st, uint32_t *dbi_en, uint32_t *msi_lo, uint32_t *msi_ram, uint32_t *wb);
 extern "C" void nw_wifi_sta_diag(uint32_t *st, uint32_t *txq, uint32_t *sq, uint32_t *te_in, uint32_t *te_done, uint32_t *hb, uint32_t *mc);
 extern "C" void nw_wifi_tx_reasons(char *out, int n);
 extern "C" void nw_wifi_rx_state(char *out, int n);
@@ -162,6 +163,8 @@ bool gFailed;
 bool gKeyed;   // the last join used a passphrase
 uint32_t gRxFrames, gRxErrors;
 uint32_t gRxNoBuffer, gRxChains, gRxLongest;   // frames dropped for want of a buffer, frames that took a chain, the longest frame
+mbuf_t gRxHead, gRxTail, gRxSpare, gRxSpareParked;
+uint32_t gRxPendingPackets, gRxPendingBytes, gRxBatches, gRxLargestBatch, gRxBulkAllocations;
 #if !PONG_WIFI_MACOS
 int gRxLastError;
 struct { unsigned count, kicks, cleared, longest; bool kicked; } gStall;   // input thread stalls (check_input)   // frames handed to the stack, refused ones and the last refusal
@@ -330,16 +333,73 @@ void note_frame(const uint8_t *e, size_t n, bool out) {
   }
   log(6, "wifi-net: dhcp %s type %u options%s", dir, msg, opts);
 }
+void free_rx_list(mbuf_t list) {
+  while (list) {
+    mbuf_t packet = list; list = mbuf_nextpkt(packet);
+    mbuf_setnextpkt(packet, nullptr); mbuf_freem(packet);
+  }
+}
+void age_rx_spares() {
+  static uint32_t seen;
+  const uint32_t batches = gRxBatches;
+  if (batches == seen) free_rx_list(__atomic_exchange_n(&gRxSpareParked, static_cast<mbuf_t>(nullptr), __ATOMIC_ACQ_REL));
+  seen = batches;
+}
+void flush_rx_batch() {
+  const ifnet_t interface = active_ifnet();
+  if (gRxHead && interface) {
+    mbuf_t packets = gRxHead; const uint32_t count = gRxPendingPackets, bytes = gRxPendingBytes;
+    gRxHead = gRxTail = nullptr; gRxPendingPackets = gRxPendingBytes = 0;
+#if PONG_WIFI_MACOS
+    const errno_t error = ifnet_input(interface, packets, nullptr);
+    gRxBatches++; if (count > gRxLargestBatch) gRxLargestBatch = count;
+    if (error) {
+      gRxErrors += count;
+      if (gRxErrors <= 8) log(4, "wifi-net: rx batch rejected count=%u err=%d", count, error);
+    } else {
+      ifnet_stat_increment_in(interface, count, bytes, 0);
+      gRxFrames += count;
+    }
+#else
+    struct ifnet_stat_increment_param inc{}; inc.packets_in = count; inc.bytes_in = bytes;
+    const errno_t error = ifnet_input(interface, packets, &inc);
+    gRxBatches++; if (count > gRxLargestBatch) gRxLargestBatch = count;
+    if (error) { gRxErrors += count; gRxLastError = error; } else gRxFrames += count;
+#endif
+  } else if (gRxHead) {
+    free_rx_list(gRxHead);
+    gRxHead = gRxTail = nullptr; gRxPendingPackets = gRxPendingBytes = 0;
+  }
+  if (gRxSpare) {
+    free_rx_list(__atomic_exchange_n(&gRxSpareParked, gRxSpare, __ATOMIC_ACQ_REL));
+    gRxSpare = nullptr;
+  }
+}
+mbuf_t allocate_rx(size_t length) {
+  if (length <= 2048) {
+    if (!gRxSpare) gRxSpare = __atomic_exchange_n(&gRxSpareParked, static_cast<mbuf_t>(nullptr), __ATOMIC_ACQ_REL);
+    if (!gRxSpare) {
+      unsigned chunks = 1;
+      if (!mbuf_allocpacket_list(64, MBUF_DONTWAIT, 2048, &chunks, &gRxSpare)) gRxBulkAllocations++;
+    }
+    if (gRxSpare) {
+      mbuf_t packet = gRxSpare; gRxSpare = mbuf_nextpkt(packet);
+      mbuf_setnextpkt(packet, nullptr); return packet;
+    }
+  }
+  mbuf_t packet = nullptr;
+  if (mbuf_allocpacket(MBUF_DONTWAIT, length, nullptr, &packet)) return nullptr;
+  return packet;
+}
 void on_rx(const uint8_t *eth, size_t length) {
   const ifnet_t interface = active_ifnet();
   if (!interface || length < 14) return;
   note_frame(eth, length, false);
-  // Two bytes ahead of the Ethernet header put the IP header on a 4-byte boundary. The packet may come back as a chain (a frame larger
-  // than one cluster, or no large cluster free): each buffer gets only what fits in it. Setting the whole length on the first one (as
-  // before) let the stack read past that buffer's end (i469: a data abort in m_copydata reading across a page).
+  // Two bytes ahead of the Ethernet header put the IP header on a 4-byte boundary.
   enum : size_t { Align = 2 };
-  mbuf_t m = nullptr;
-  if (mbuf_allocpacket(MBUF_DONTWAIT, length + Align, nullptr, &m) || !m) { gRxNoBuffer++; return; }
+  mbuf_t m = allocate_rx(length + Align);
+  if (!m && gRxHead) { flush_rx_batch(); m = allocate_rx(length + Align); }
+  if (!m) { gRxNoBuffer++; return; }
   if (length > gRxLongest) gRxLongest = static_cast<uint32_t>(length);
   if (mbuf_next(m)) gRxChains++;
   size_t done = 0; bool first = true;
@@ -351,21 +411,15 @@ void on_rx(const uint8_t *eth, size_t length) {
   }
   if (done != length) { gRxNoBuffer++; mbuf_freem(m); return; }
   mbuf_pkthdr_setlen(m, length);
+  mbuf_pkthdr_setrcvif(m, interface);
 #if PONG_WIFI_MACOS
-  mbuf_pkthdr_setrcvif(m, interface);
   bpf_tap_in(interface, DLT_EN10MB, m, nullptr, 0);
-  if (pong_macos_wifi_input(m)) gRxFrames++;
-  else {
-    gRxErrors++;
-    if (gRxErrors <= 8) log(4, "wifi-net: rx input rejected len=%u err=%u", static_cast<unsigned>(length), gRxErrors);
-  }
-#else
-  mbuf_pkthdr_setrcvif(m, interface);
-  mbuf_pkthdr_setheader(m, mbuf_data(m)); mbuf_adj(m, 14);   // the stack wants the Ethernet header apart from the payload
-  struct ifnet_stat_increment_param inc; memset(&inc, 0, sizeof inc); inc.packets_in = 1; inc.bytes_in = static_cast<uint32_t>(length);
-  const errno_t e = ifnet_input(interface, m, &inc);
-  if (e) { gRxErrors++; gRxLastError = e; } else gRxFrames++;
 #endif
+  mbuf_pkthdr_setheader(m, mbuf_data(m)); mbuf_adj(m, 14);
+  mbuf_setnextpkt(m, nullptr);
+  if (gRxTail) mbuf_setnextpkt(gRxTail, m); else gRxHead = m;
+  gRxTail = m; gRxPendingPackets++; gRxPendingBytes += static_cast<uint32_t>(length);
+  if (gRxPendingPackets >= 64) flush_rx_batch();
 }
 #if PONG_WIFI_MACOS
 void log_mac_traffic() {
@@ -390,6 +444,10 @@ void log_mac_traffic() {
   log(6, "wifi-net: wk t=%u ph=%u irq=%u wk=%u msi=%u st=%u txq=%u sq=%u te=%u/%u mc=%u hb=%u", wt, wp, wi, ww, wm, ss, txq, sq, te_in, te_done, mc, hb);
   log(6, "wifi-net: tx %s", txr);
   log(6, "wifi-net: rx %s | %s", rxr, rgr);
+  uint32_t pst = 0, pmk = 0, dst = 0, den = 0, mlo = 0, mram = 0, wb = 0;
+  pong_wifi_get_msi_diag(&pst, &pmk, &dst, &den, &mlo, &mram, &wb);
+  log(6, "wifi-net: msi pst=%#x pmk=%#x dst=%#x den=%#x lo=%#x ram=%#x wb=%u bt=%u mx=%u ba=%u", pst, pmk, dst, den, mlo, mram, wb, gRxBatches, gRxLargestBatch, gRxBulkAllocations);
+  age_rx_spares();
   log(6, "wifi-net: wh s=%u k=%llu off=%#llx d=%llu ts=%llu", __atomic_load_n(&nw_wifi_step_stage, __ATOMIC_RELAXED),
       (unsigned long long)nw_wifi_where[0], (unsigned long long)nw_wifi_where[1],
       (unsigned long long)nw_wifi_where[2], (unsigned long long)nw_wifi_where[3]);
@@ -426,8 +484,14 @@ int transmit(mbuf_t m) {
     return 0;
   }
   if (length >= 14 && length <= 2000) {
-    uint8_t frame[2000];
-    result = mbuf_copydata(m, 0, length, frame);
+    uint8_t scratch[2000];
+    const uint8_t *frame = nullptr;
+    if (mbuf_len(m) >= length) {
+      frame = static_cast<const uint8_t *>(mbuf_data(m));
+    } else {
+      result = mbuf_copydata(m, 0, length, scratch);
+      frame = scratch;
+    }
     if (!result) {
       note_frame(frame, length, true);
       if (nw_wifi_tx(frame, length)) {
@@ -1198,6 +1262,8 @@ void log_traffic() {
 // Install worker callbacks before nw_wifi_start. The interface and its MAC
 // are published only after the real station is ready. RX already drops
 // frames before gIf exists; those buffers remain owned by the station.
+extern "C" void pong_wifi_net_flush_rx(void) { flush_rx_batch(); }
+
 extern "C" bool pong_wifi_net_prepare(void) {
   if (!gGrp) gGrp = lck_grp_alloc_init("pong-wifi-net", LCK_GRP_ATTR_NULL);
   if (!gGrp) return false;
