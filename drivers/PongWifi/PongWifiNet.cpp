@@ -37,6 +37,7 @@ extern "C" {
 #include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <sys/systm.h>
+#include <pexpert/pexpert.h>
 #include <stdarg.h>
 #include "nw_abi.h"
 
@@ -49,6 +50,9 @@ extern "C" void nw_wifi_sta_diag(uint32_t *st, uint32_t *txq, uint32_t *sq, uint
 extern "C" void nw_wifi_tx_reasons(char *out, int n);
 extern "C" void nw_wifi_rx_state(char *out, int n);
 extern "C" void nw_wifi_ring_state(char *out, int n);
+extern "C" unsigned nw_wifi_rx_last_csum;
+extern "C" void nw_wifi_link_rate_info(unsigned *rate_mbps, unsigned *mcs);
+extern "C" int nw_wifi_tx_edge(const uint8_t *eth, size_t len, int *wake_needed);
 extern "C" volatile unsigned int nw_wifi_step_stage;
 extern "C" volatile uint64_t nw_wifi_where[4];
 #if PONG_WIFI_MACOS
@@ -165,6 +169,8 @@ uint32_t gRxFrames, gRxErrors;
 uint32_t gRxNoBuffer, gRxChains, gRxLongest;   // frames dropped for want of a buffer, frames that took a chain, the longest frame
 mbuf_t gRxHead, gRxTail, gRxSpare, gRxSpareParked;
 uint32_t gRxPendingPackets, gRxPendingBytes, gRxBatches, gRxLargestBatch, gRxBulkAllocations;
+bool gHwCsum = true;
+uint32_t gRxCsumOk;
 #if !PONG_WIFI_MACOS
 int gRxLastError;
 struct { unsigned count, kicks, cleared, longest; bool kicked; } gStall;   // input thread stalls (check_input)   // frames handed to the stack, refused ones and the last refusal
@@ -391,6 +397,36 @@ mbuf_t allocate_rx(size_t length) {
   if (mbuf_allocpacket(MBUF_DONTWAIT, length, nullptr, &packet)) return nullptr;
   return packet;
 }
+void apply_rx_csum(mbuf_t m, const uint8_t *frame, size_t held, size_t length, unsigned csum_ok) {
+  if (!gHwCsum || !csum_ok || held < 34) return;
+  const unsigned ethType = static_cast<unsigned>(frame[12]) << 8 | frame[13];
+  if (ethType == 0x0800u) {
+    const uint8_t *ip = frame + 14;
+    const unsigned ihl = static_cast<unsigned>(ip[0] & 0x0fu) * 4u;
+    const unsigned total = static_cast<unsigned>(ip[2]) << 8 | ip[3];
+    const unsigned frag = (static_cast<unsigned>(ip[6]) << 8 | ip[7]) & 0x3fffu;
+    if ((ip[0] >> 4) != 4u || ihl != 20u || frag != 0u || total < 20u || 14u + total > length) return;
+    const uint8_t proto = ip[9];
+    if (proto == 6u && total >= 40u) {
+      mbuf_set_csum_performed(m, MBUF_CSUM_DID_IP | MBUF_CSUM_IP_GOOD | MBUF_CSUM_DID_DATA | MBUF_CSUM_PSEUDO_HDR, 0xffffu);
+      gRxCsumOk++;
+    } else if (proto == 17u && total >= 28u && held >= 42u && (frame[40] | frame[41]) != 0u) {
+      mbuf_set_csum_performed(m, MBUF_CSUM_DID_IP | MBUF_CSUM_IP_GOOD | MBUF_CSUM_DID_DATA | MBUF_CSUM_PSEUDO_HDR, 0xffffu);
+      gRxCsumOk++;
+    } else {
+      mbuf_set_csum_performed(m, MBUF_CSUM_DID_IP | MBUF_CSUM_IP_GOOD, 0u);
+    }
+  } else if (ethType == 0x86ddu && held >= 62u) {
+    const uint8_t *ip6 = frame + 14;
+    const unsigned plen = static_cast<unsigned>(ip6[4]) << 8 | ip6[5];
+    const uint8_t nh = ip6[6];
+    if ((ip6[0] >> 4) != 6u || 14u + 40u + plen > length) return;
+    if ((nh == 6u && plen >= 20u) || (nh == 17u && plen >= 8u && (frame[60] | frame[61]) != 0u)) {
+      mbuf_set_csum_performed(m, MBUF_CSUM_DID_DATA | MBUF_CSUM_PSEUDO_HDR, 0xffffu);
+      gRxCsumOk++;
+    }
+  }
+}
 void on_rx(const uint8_t *eth, size_t length) {
   const ifnet_t interface = active_ifnet();
   if (!interface || length < 14) return;
@@ -412,6 +448,7 @@ void on_rx(const uint8_t *eth, size_t length) {
   if (done != length) { gRxNoBuffer++; mbuf_freem(m); return; }
   mbuf_pkthdr_setlen(m, length);
   mbuf_pkthdr_setrcvif(m, interface);
+  apply_rx_csum(m, static_cast<const uint8_t *>(mbuf_data(m)), mbuf_len(m), length, nw_wifi_rx_last_csum);
 #if PONG_WIFI_MACOS
   bpf_tap_in(interface, DLT_EN10MB, m, nullptr, 0);
 #endif
@@ -446,7 +483,8 @@ void log_mac_traffic() {
   log(6, "wifi-net: rx %s | %s", rxr, rgr);
   uint32_t pst = 0, pmk = 0, dst = 0, den = 0, mlo = 0, mram = 0, wb = 0;
   pong_wifi_get_msi_diag(&pst, &pmk, &dst, &den, &mlo, &mram, &wb);
-  log(6, "wifi-net: msi pst=%#x pmk=%#x dst=%#x den=%#x lo=%#x ram=%#x wb=%u bt=%u mx=%u ba=%u", pst, pmk, dst, den, mlo, mram, wb, gRxBatches, gRxLargestBatch, gRxBulkAllocations);
+  unsigned rmbps = 0, rmcs = 0; nw_wifi_link_rate_info(&rmbps, &rmcs);
+  log(6, "wifi-net: msi pst=%#x pmk=%#x dst=%#x den=%#x lo=%#x ram=%#x wb=%u bt=%u mx=%u ba=%u csum=%u r=%u mcs=%u", pst, pmk, dst, den, mlo, mram, wb, gRxBatches, gRxLargestBatch, gRxBulkAllocations, gRxCsumOk, rmbps, rmcs);
   age_rx_spares();
   log(6, "wifi-net: wh s=%u k=%llu off=%#llx d=%llu ts=%llu", __atomic_load_n(&nw_wifi_step_stage, __ATOMIC_RELAXED),
       (unsigned long long)nw_wifi_where[0], (unsigned long long)nw_wifi_where[1],
@@ -494,7 +532,8 @@ int transmit(mbuf_t m) {
     }
     if (!result) {
       note_frame(frame, length, true);
-      if (nw_wifi_tx(frame, length)) {
+      int wakeNeeded = 1;
+      if (nw_wifi_tx_edge(frame, length, &wakeNeeded)) {
         static uint32_t dropped;
         const uint32_t n = __atomic_add_fetch(&dropped, 1u, __ATOMIC_RELAXED);
         if (n <= 5u || (n & 255u) == 0u) log(6, "wifi-net: TX queue full, dropped=%u", n);
@@ -502,7 +541,7 @@ int transmit(mbuf_t m) {
         result = 0;
       } else {
         if (ifnet_t interface = active_ifnet()) ifnet_stat_increment_out(interface, 1, static_cast<uint32_t>(length), 0);
-        pong_wifi_wake();
+        if (wakeNeeded) pong_wifi_wake();
       }
     }
   } else {
@@ -812,7 +851,7 @@ int apple80211(bool set, apple80211req &rq, bool kernel = false) {
     if (type == kRssi && st.state != NW_STA_UP) return ENOENT;
     const uint32_t v = static_cast<uint32_t>(type == kRssi ? static_cast<int32_t>(st.signal_dbm) : -95);
     w[0] = 1; w[1] = 1; w[2] = 0; for (int i = 3; i < 13; i++) w[i] = v; return copy_out(rq, w, 13 * 4, kernel); }
-  case kRate: return answer_value(rq, st.state == NW_STA_UP ? 54 : 0, kernel);
+  case kRate: { unsigned mbps = 0; nw_wifi_link_rate_info(&mbps, nullptr); return answer_value(rq, st.state == NW_STA_UP ? (mbps ? mbps : 54) : 0, kernel); }
   case kTxPower: return answer_value(rq, 15, kernel);
   case kDriverVersion: case kHardwareVersion: { const char *v = type == kDriverVersion ? "nativewifi 1" : "QCA6490 (ath11k/WCN6855)"; strlcpy(reinterpret_cast<char *>(out.raw), v, 256); return copy_out(rq, out.raw, 256, kernel); }
   case kCountryCode: { char cc[3]; country(cc, out.bss); return answer_bytes(rq, cc, 3, kernel); }   // the two letters and a NUL (the daemon asks with a 3-byte buffer)
@@ -845,7 +884,7 @@ int apple80211(bool set, apple80211req &rq, bool kernel = false) {
     nw_bss_info &b = out.bss; const int count = nw_wifi_bss_count();
     for (int i = 0; i < count; i++) if (!nw_wifi_bss_get(i, &b) && !memcmp(b.bssid, st.bssid, 6)) { fill_result(out.res, b, rq.req_len); return copy_out(rq, &out.res, sizeof out.res, kernel); }
     return ENOENT; }
-  case kMcs: return answer_value(rq, 0, kernel);
+  case kMcs: { unsigned mcs = 0; nw_wifi_link_rate_info(nullptr, &mcs); return answer_value(rq, st.state == NW_STA_UP ? mcs : 0, kernel); }
   case kChannelsInfo: {
     const uint32_t hdr[4] = { 1, 0, 0, 0 };
     return copy_out(rq, hdr, sizeof hdr, kernel);
@@ -1265,6 +1304,7 @@ void log_traffic() {
 extern "C" void pong_wifi_net_flush_rx(void) { flush_rx_batch(); }
 
 extern "C" bool pong_wifi_net_prepare(void) {
+  { uint32_t hwCsum = 1; PE_parse_boot_argn("wifi-hw-csum", &hwCsum, sizeof hwCsum); gHwCsum = hwCsum != 0; }
   if (!gGrp) gGrp = lck_grp_alloc_init("pong-wifi-net", LCK_GRP_ATTR_NULL);
   if (!gGrp) return false;
   if (!gLock) gLock = lck_mtx_alloc_init(gGrp, LCK_ATTR_NULL);

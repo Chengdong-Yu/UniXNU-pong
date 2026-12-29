@@ -505,8 +505,47 @@ void ieee80211_queue_work(struct ieee80211_hw *hw, struct work_struct *work) { i
         raise RuntimeError('nw_pci.c MRRS setting changed')
     # Match root port (512B) and Sheng default instead of clamping QCA6490 reads to 128B.
     (out / 'nw_pci_pong.c').write_text(pci_shim.replace(old_mrrs, '(ctl & ~0x7000u) | 0x2000u', 1))
+    net_shim = (shared / 'src/nw_net.c').read_text()
+    old_skb_alloc = 'struct sk_buff *alloc_skb(unsigned int size, gfp_t f) {\n  (void)f; struct sk_buff *s = lx_alloc(sizeof *s, 1); if (!s) return 0;'
+    old_skb_free = 'void kfree_skb(struct sk_buff *s) { if (!s) return; lx_plat->dma_free(0, s->head, 0); lx_free(s); }'
+    if net_shim.count(old_skb_alloc) != 1 or net_shim.count(old_skb_free) != 1:
+        raise RuntimeError('nw_net.c skb alloc/free layout changed')
+    skb_pool_code = """/* Upstream Ath12kWifi a42666a: LIFO sk_buff metadata reuse pool. */
+#define PONG_SKB_POOL_MAX 2048u
+static struct sk_buff *pong_skb_pool;
+static unsigned pong_skb_pool_count;
+static volatile int pong_skb_pool_lock;
+static struct sk_buff *pong_skb_struct_alloc(void) {
+  struct sk_buff *s = 0;
+  while (__atomic_exchange_n(&pong_skb_pool_lock, 1, __ATOMIC_ACQUIRE)) { }
+  if (pong_skb_pool) { s = pong_skb_pool; pong_skb_pool = s->next; pong_skb_pool_count--; }
+  __atomic_store_n(&pong_skb_pool_lock, 0, __ATOMIC_RELEASE);
+  if (s) { memset(s, 0, sizeof(*s)); return s; }
+  return lx_alloc(sizeof *s, 1);
+}
+static void pong_skb_struct_free(struct sk_buff *s) {
+  int cached = 0;
+  while (__atomic_exchange_n(&pong_skb_pool_lock, 1, __ATOMIC_ACQUIRE)) { }
+  if (pong_skb_pool_count < PONG_SKB_POOL_MAX) {
+    s->next = pong_skb_pool; pong_skb_pool = s; pong_skb_pool_count++; cached = 1;
+  }
+  __atomic_store_n(&pong_skb_pool_lock, 0, __ATOMIC_RELEASE);
+  if (!cached) lx_free(s);
+}
+"""
+    net_shim = net_shim.replace(
+        old_skb_alloc,
+        skb_pool_code + 'struct sk_buff *alloc_skb(unsigned int size, gfp_t f) {\n  (void)f; struct sk_buff *s = pong_skb_struct_alloc(); if (!s) return 0;',
+        1,
+    ).replace(
+        old_skb_free,
+        'void kfree_skb(struct sk_buff *s) { if (!s) return; lx_plat->dma_free(0, s->head, 0); pong_skb_struct_free(s); }',
+        1,
+    )
+    (out / 'nw_net_pong.c').write_text(net_shim)
     replacements = {'src/nw_sta.c': out / 'nw_sta_pong.c',
                     'src/nw_mac80211.c': out / 'nw_mac80211_pong.c',
+                    'src/nw_net.c': out / 'nw_net_pong.c',
                     'src/nw_pci.c': out / 'nw_pci_pong.c',
                     'shim/src/lx_rt.c': out / 'lx_rt_pong.c'}
     jobs += [(replacements.get(n, shared / n), out / ('shared_' + Path(n).stem + '.o'), []) for n in common_sources]
