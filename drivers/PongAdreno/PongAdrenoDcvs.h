@@ -79,11 +79,11 @@ static void worker(void *,wait_result_t) {
     nanoseconds_to_absolutetime(300000000,&wakeSpan);
     uint32_t touches=touchActivity(), votes=0;
     bool rested=false;
-    bool wasSleeping=false,wasActive=true;
-    IOLog("Pong GPU DCVS: ultra-aggressive 4/8ms policy ready OPPs=%u floor=%uMHz active=%uMHz top=%uMHz idle=%ums span=%u; real HFI ACKs required\n",
+    bool wasSleeping=false,wasActive=true,wasPanelOff=false;
+    IOLog("Pong GPU DCVS: adaptive 8/16/40/200ms policy ready OPPs=%u floor=%uMHz active=%uMHz top=%uMHz idle=%ums span=%u; real HFI ACKs required\n",
           count,levels[floor].mhz,levels[activeFloor].mhz,levels[top].mhz,idleMs,span);
     for(;;) {
-        IOSleep(wasActive?4:8);uint64_t ticks=0;
+        IOSleep(wasPanelOff?200:(wasActive?8:(rested?40:16)));uint64_t ticks=0;
         if(&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping,__ATOMIC_ACQUIRE)) {
             wasSleeping=true;continue;
         }
@@ -132,6 +132,7 @@ static void worker(void *,wait_result_t) {
         const bool panelOff=(&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off,__ATOMIC_ACQUIRE)!=0);
         if(panelOff){touchEnd=0;wakeEnd=0;wanted=floor;}
         else if(wanted<((activeMask || pending)?activeFloor:floor))wanted=(activeMask || pending)?activeFloor:floor;
+        wasPanelOff=panelOff;
         wasActive=!panelOff && (activeMask!=0 || pending || now<touchEnd || now<wakeEnd);
         if(wanted!=current) {
             PongGpuPowerResult result{};

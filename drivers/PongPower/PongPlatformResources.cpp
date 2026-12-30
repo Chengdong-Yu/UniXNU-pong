@@ -83,7 +83,7 @@ bool fail(const char *message) {
     return false;
 }
 constexpr unsigned ActiveTcs=0xd00+4*0x2a0;
-struct PendingVote {bool active=false,reported=false;uint32_t address=0,value=0;bool completed=false,progressed=false;};
+struct PendingVote {bool active=false,reported=false;uint32_t address=0,value=0;bool completed=false,progressed=false,statusCleared=false;};
 PendingVote pendingVote;
 bool controlWrite(uint32_t value) {
     wr(ActiveTcs+0x14,value);
@@ -109,7 +109,7 @@ bool retireVote(unsigned budgetMs) {
         if((status&0x10100)==0x10100&&idle&&
            rd(ActiveTcs+0x1c)==1&&rd(ActiveTcs+0x34)==pendingVote.address&&
            rd(ActiveTcs+0x38)==pendingVote.value&&
-           (pendingVote.progressed||(rd(0xd04)&(1u<<4))))pendingVote.completed=true;
+           (pendingVote.progressed||pendingVote.statusCleared||(rd(0xd04)&(1u<<4))))pendingVote.completed=true;
         if(pendingVote.completed) {
             wr(ActiveTcs+0x1c,0);wr(0xd08,1u<<4);
             if(!controlWrite(rd(ActiveTcs+0x14)&~(1u<<24)))return false;
@@ -118,10 +118,23 @@ bool retireVote(unsigned budgetMs) {
         }
         if(++spins%32)IODelay(10);else IOSleep(1);
     }while(now()<end);
+    // Ultra-fast completion fallback: if hardware completed before the first poll saw !idle/0
+    // (and CMD_STATUS is read-only), retire after the full budget when TCS4 is idle with
+    // ISSUED|COMPL set and our exact address/value/enable/trigger latched.
+    const unsigned fstatus=rd(ActiveTcs+0x3c),fidle=rd(ActiveTcs+0x18),fctl=rd(ActiveTcs+0x14);
+    if((fstatus&0x10100)==0x10100&&fidle&&
+       rd(ActiveTcs+0x1c)==1&&rd(ActiveTcs+0x34)==pendingVote.address&&
+       rd(ActiveTcs+0x38)==pendingVote.value&&(fctl&0x01010000u)==0x01010000u) {
+        wr(ActiveTcs+0x1c,0);wr(0xd08,1u<<4);
+        if(!controlWrite(fctl&~(1u<<24)))return false;
+        IOLog("Pong resources: RPMh fast-complete retired address=%x value=%x status=%x ctl=%x irq=%x cleared=%u\n",
+            pendingVote.address,pendingVote.value,fstatus,fctl,rd(0xd04),pendingVote.statusCleared);
+        pendingVote={};return true;
+    }
     if(!pendingVote.reported) {
         pendingVote.reported=true;
-        IOLog("Pong resources: RPMh request retained address=%x value=%x status=%x idle=%x control=%x irq=%x progressed=%u; no slot overwrite\n",
-            pendingVote.address,pendingVote.value,rd(ActiveTcs+0x3c),rd(ActiveTcs+0x18),rd(ActiveTcs+0x14),rd(0xd04),pendingVote.progressed);
+        IOLog("Pong resources: RPMh request retained address=%x value=%x status=%x idle=%x control=%x irq=%x progressed=%u cleared=%u; no slot overwrite\n",
+            pendingVote.address,pendingVote.value,fstatus,fidle,fctl,rd(0xd04),pendingVote.progressed,pendingVote.statusCleared);
     }
     return false;
 }
@@ -153,10 +166,12 @@ bool rawVote(uint32_t addr, uint32_t value) {
         if (now() >= end) return fail("TCS4 completion did not clear");
         IOSleep(1);
     }
+    wr(b + 0x3c, 0); (void)rd(b + 0x3c);
     wr(b + 0x30, 0x10108); wr(b + 0x34, addr); wr(b + 0x38, value);
     wr(b + 0x10, 1); wr(b + 0x1c, 1);
     if(rd(b+0x34)!=addr||rd(b+0x38)!=value||!controlWrite(1u<<16))return fail("TCS4 request/enable did not latch");
-    pendingVote={true,false,addr,value};
+    const bool statusCleared=((rd(b+0x3c)&0x10100)==0);
+    pendingVote={true,false,addr,value,false,false,statusCleared};
     wr(b + 0x14, (1u << 16) | (1u << 24));
     return retireVote(100);
 }

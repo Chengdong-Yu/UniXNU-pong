@@ -666,7 +666,7 @@ void worker(void *,wait_result_t) {
      pong_wifi_net_start(st.mac);log(6,"QCA6490 station ready; starting actual scan");nw_wifi_scan(nullptr,0);
    }}
    __atomic_store_n(&gWifiPhase,4,__ATOMIC_RELAXED);
-   if(!busy){waitWorker(storm?2:(irqSeen?10:1));sliceStarted=now();}
+   if(!busy){waitWorker(storm?2:(irqSeen?50:1));sliceStarted=now();}
    else if(now()-sliceStarted>=4){thread_yield_to_preemption();sliceStarted=now();}
    __atomic_store_n(&gWifiPhase,5,__ATOMIC_RELAXED);
  }}

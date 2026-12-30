@@ -390,9 +390,9 @@ static void selectUtmiClock() {
  IOSleep(1);
  qscratch.w(0x08,qscratch.r(0x08)&~disablePipe);
 }
-static void events() {
+static bool events() {
  unsigned count=core.r(DWC3_GEVNTCOUNT(0))&0xfffc;
- if(count>4096){failed=true;IOLog("PongUSB: event ring overrun\n");return;}
+ if(count>4096){failed=true;IOLog("PongUSB: event ring overrun\n");return true;}
  for(unsigned done=0;done<count;done+=4) {
   auto event=dma.r(eventOffset);eventOffset=(eventOffset+4)&4095;
   if(!(event&1))epEvent(event);
@@ -417,6 +417,7 @@ static void events() {
   }
  }
  if(count)core.w(DWC3_GEVNTCOUNT(0),count);
+ return count!=0;
 }
 static void console() {
  if(!configured || !dtr)return;
@@ -973,6 +974,7 @@ static void worker(void *,wait_result_t) {
   bool hosting=false;
   unsigned hostAttempts=0;
   unsigned deviceStartFails=0;
+  uint64_t cdcActiveUntil=0;
   bool hostDeferred=false;
   bool returningToDevice=false;
   bool reportHostSession=false;
@@ -1133,7 +1135,7 @@ static void worker(void *,wait_result_t) {
     sessionDeadline=phyNow()+2000;
     applyPortOverride(true);
    }
-   events();
+   const bool cdcEvBusy=events();
    if(reportHostSession && configured && dtr) {
     IOLog("Pong USB host: last session connected PORTSC=%#x/%#x NXP valid=%u device=%#x link=%#x IRQs=%u\n",
           hostStatus.connectedUsb2,hostStatus.connectedUsb3,unsigned(hostStatus.repeaterObserved),
@@ -1147,7 +1149,8 @@ static void worker(void *,wait_result_t) {
           core.r(DWC3_DSTS),core.r(DWC3_GEVNTCOUNT(0)));
    }
    console();
-   IOSleep(configured?2:10);
+   if(cdcEvBusy || txActive || snapActive || sessionDeadline)cdcActiveUntil=now+200;
+   IOSleep((configured && now<cdcActiveUntil)?2:(configured?16:20));
   }
   if(DWC3_GCTL_PRTCAP(core.r(DWC3_GCTL))==DWC3_GCTL_PRTCAP_DEVICE)stopDevice();
   IOLog("Pong USB: role worker stopped, DMA retained\n");

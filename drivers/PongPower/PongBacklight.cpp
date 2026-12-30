@@ -429,7 +429,7 @@ class PongBacklight : public IOService {
             }
             if (operation == SetReadSize) {
                 if (!startQuery()) {
-                    if (leaseBusy) { timer->setTimeoutMS(1); return; }
+                    if (leaseBusy) { timer->setTimeoutMS(4); return; }
                     recoverTransient("DSI BTA engine unavailable", false); return;
                 }
                 timer->setTimeoutMS(1); return;
@@ -488,14 +488,14 @@ class PongBacklight : public IOService {
             }
             if (nowNs() < verifyAfter) { timer->setTimeoutMS(2); return; }
             if (!startRead(ReadVerify)) {
-                if (leaseBusy) { timer->setTimeoutMS(1); return; }
+                if (leaseBusy) { timer->setTimeoutMS(4); return; }
                 recoverTransient("DSI readback engine unavailable", false); return;
             }
             timer->setTimeoutMS(1); return;
         }
         if (!published) {
             if (!startRead(ReadInitial)) {
-                if (leaseBusy) { timer->setTimeoutMS(1); return; }
+                if (leaseBusy) { timer->setTimeoutMS(4); return; }
                 recoverTransient("DSI engine not ready at handoff", false); return;
             }
             timer->setTimeoutMS(1); return;
@@ -514,7 +514,7 @@ class PongBacklight : public IOService {
             const uint32_t wire = encodedLevel(next);
             const uint32_t words[] = {0xc0390003u, 0xff000051u | (wire << 8)};
             if (!beginTransaction(words, 2, lowPowerWrite)) {
-                if (leaseBusy) { timer->setTimeoutMS(1); return; }
+                if (leaseBusy) { timer->setTimeoutMS(4); return; }
                 recoverTransient("DSI write engine unavailable", false); return;
             }
             operation = WriteLevel;
