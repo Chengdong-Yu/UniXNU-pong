@@ -61,6 +61,7 @@ char PE_builtin_boot_args[] =
     "validation_disables=0x11040 sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 "
     "timebase-user=1 boot-payload-release=1 pong_cpu_policy=2 pong_mem_max=1 pong_gpu_lock_max=1 pong_prime_core=1 armcpu-idle-latency-us=20 pong_cpu_boost=1 cpufreq-boost=1 gpu-bo-contig=16 gpu-preempt-aging-us=250000 gpu-preempt-min-slice-us=4000 gop-timed-present=1 disable-watchdogd=1 gpu-pool=0 acm_fastsim=1 vm_compression_limit=163840 disable_exc_resource=1 "
     "exec-env=iconservicesagent:CI_ENABLE_MPS=0 "
+    "offline-key-events=1 aks=1 aks-sls=3 aks-data-identity=1 aks-keybag=1 "
     "vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget "
     "deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/cryptexd,/usr/libexec/wifip2pd,/usr/libexec/PerfPowerServices,/usr/libexec/coreduetd,/usr/libexec/ReportMemoryException";
 }

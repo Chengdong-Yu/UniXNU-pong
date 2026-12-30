@@ -13,7 +13,7 @@ description = "Nothing Phone (2) macOS 27.3 port"
 kit = "pong"
 
 [components]
-include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "RamBlock", "VerifiedRoot", "SoftwareAES", "GopFramebuffer"]
+include = ["ArmDTPlatform", "ArmCpu", "XnuPrelink", "DarwinBoot", "RamBlock", "VerifiedRoot", "SoftwareAES", "AppleKeyStoreState", "GopFramebuffer"]
 
 [device_tree]
 source = "device:dts/pong.dts"
@@ -38,7 +38,7 @@ patch_series = [
 archives = [
   "build-corecrypto-14.py", "build-corecrypto-14.py --namespace",
   "component:ArmDTPlatform", "component:ArmCpu", "build-libpthread-kernel.py",
-  "build-pong-macos-storage.py", "build-pong-macos-aes.py", "build-pong-macos-hid.py",
+  "build-pong-macos-storage.py", "build-pong-macos-aes.py", "build-pong-macos-keystore.py", "build-pong-macos-hid.py",
   "build-pong-macos-display.py", "build-pong-macos-a730.py", "build-pong-macos-cdc.py",
   "build-pong-macos-usb-host.py --boot-firmware",
   "build-pong-macos-network.py",
@@ -50,6 +50,7 @@ archives = [
 [kernel.embedded_components]
 RamBlock = "build-pong-macos-storage.py"
 SoftwareAES = "build-pong-macos-aes.py"
+AppleKeyStoreState = "build-pong-macos-keystore.py"
 
 [firmware]
 config = "pong"
