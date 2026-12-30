@@ -22,6 +22,7 @@ extern "C" void PongWifiNetStaticInit(void) __asm__("__GLOBAL__sub_I_PongWifiNet
 extern "C" IOReturn pong_macos_wifi_client(IOService *, task_t, void *, UInt32, IOUserClient **);
 extern "C" int pong_macos_wifi_request(unsigned long, void *);
 extern "C" int pong_macos_wifi_tx(mbuf_t);
+extern "C" errno_t ifnet_set_link_quality(ifnet_t, int);
 
 extern "C" bool PongWifiStationAddress(uint8_t address[6])
 {
@@ -84,6 +85,13 @@ class PongMacEthernet : public IOEthernetController {
     bool enabled = false;
     bool associated = false;
 
+    // IOEthernetInterface only auto-updates link quality for kIOMediumEthernet;
+    // IEEE 802.11 controllers must report IFNET_LQM_THRESH_* explicitly so
+    // State:/Network/Interface/en0/LinkQuality leaves -2 (off) and apsd/PersistentConnection
+    // treats Wi-Fi as usable.
+    static constexpr int kIfnetLqmOff = -2;
+    static constexpr int kIfnetLqmGood = 100;
+
     void updateLink()
     {
         const bool active = enabled && associated;
@@ -91,8 +99,10 @@ class PongMacEthernet : public IOEthernetController {
                       active ? medium : nullptr,
                       active ? (1000ULL * 1000 * 1000) : 0);
         const ifnet_t ifp = bsdInterface();
-        IOLog("Pong Ethernet: link %s (enabled=%d associated=%d ifflags=%#x)\n",
-              active ? "active" : "down", enabled, associated, ifp ? ifnet_flags(ifp) : 0u);
+        const int lqm = active ? kIfnetLqmGood : kIfnetLqmOff;
+        const errno_t lqmErr = ifp ? ifnet_set_link_quality(ifp, lqm) : ENXIO;
+        IOLog("Pong Ethernet: link %s (enabled=%d associated=%d ifflags=%#x lqm=%d err=%d)\n",
+              active ? "active" : "down", enabled, associated, ifp ? ifnet_flags(ifp) : 0u, lqm, lqmErr);
     }
 
 public:
