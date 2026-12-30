@@ -44,13 +44,14 @@ enum : uint32_t {
 // Match UniXNU-sheng macOS 27.3 AppleARMBacklight perceptual curve over NT37705 DBV [10..4095].
 // Factory DTB (qcom,mdss_dsi_nt37705_visionox_amoled_120hz_cmd): bl-min=10, bl-max=4095, hbm=4080,
 // inverted-dbv=1; AOD refs (5nits=0x0155, 30nits=0x0800, 60nits=0x0fff) confirm OLED exponential response.
-constexpr uint32_t kMinNits=1,kMinMilliNits=1355,kMidNits=114,kMaxNits=500;
-constexpr uint32_t kMinDbv=10,kMaxDbv=4095;
+constexpr uint32_t kMinNits=6,kMinMilliNits=1355,kVisibleMinMilliNits=5877,kMidNits=165,kMaxNits=500;
+constexpr uint32_t kMinDbv=10,kVisibleMinDbv=1024,kMaxDbv=4095;
+// 17-entry geometric table from kVisibleMinDbv (5.88 nits) to 500 nits so slider 0.0 is never black.
 static const int32_t kMacMarketingTable[17] = {
-    0x00015ae1, 0x0001f646, 0x0002d53f, 0x00041a5e,
-    0x0005f127, 0x0008947b, 0x000c6d50, 0x0011ff3b,
-    0x001a10e5, 0x0025a2d1, 0x0036824e, 0x004ef1aa,
-    0x0071fcee, 0x00a516c9, 0x00ef18d5, 0x01593ba6,
+    0x0005e083, 0x0007c223, 0x000a3df0, 0x000d8546,
+    0x0011d94c, 0x00179005, 0x001f1afd, 0x00291019,
+    0x0036353b, 0x00478f9c, 0x005e7815, 0x007cb5e4,
+    0x00a4a201, 0x00d955c7, 0x011ee88b, 0x017ac0e3,
     (int32_t)(kMaxNits << 16),
 };
 static uint32_t milliNitsForLevel(uint32_t value) {
@@ -70,11 +71,10 @@ static uint32_t milliNitsForLevel(uint32_t value) {
     return milli < kMinMilliNits ? kMinMilliNits : milli > kMaxNits * 1000u ? kMaxNits * 1000u : milli;
 }
 static uint32_t levelForNits(int32_t fixed) {
-    if (fixed <= 0) return 0;
-    if (fixed <= kMacMarketingTable[0]) return kMinDbv;
+    if (fixed <= 0 || fixed <= kMacMarketingTable[0]) return kVisibleMinDbv;
     if (fixed >= (int32_t)(kMaxNits << 16)) return kMaxDbv;
     const uint64_t targetMilli = ((uint64_t)(uint32_t)fixed * 1000u + (1ULL << 15)) >> 16;
-    uint32_t low = kMinDbv, high = kMaxDbv;
+    uint32_t low = kVisibleMinDbv, high = kMaxDbv;
     while (low < high) {
         const uint32_t mid = low + (high - low + 1u) / 2u;
         if (milliNitsForLevel(mid) <= targetMilli) low = mid;
@@ -132,7 +132,8 @@ class PongBacklight : public IOService {
     }
     uint32_t clamped(uint32_t value) const {
         if (value > board.maximum) value = board.maximum;
-        if (value && value < board.minimum) value = board.minimum;
+        const uint32_t floor = board.minimum > kVisibleMinDbv ? board.minimum : kVisibleMinDbv;
+        if (value < floor) value = floor;
         return value;
     }
     void acknowledge(bool clearErrors = false) {
@@ -277,7 +278,7 @@ class PongBacklight : public IOService {
         if(ok)ok=setProperty("backlight-marketing-table",marketing)&&setProperty("LmaxProduct",maximum)&&
             setProperty("LminProduct",minimum)&&setProperty("LmidProduct",middle)&&
             setProperty("backlight-calibration-parameters",calibration);
-        if(ok)setProperty("PongBrightnessScale","NT37705 DBV 10..4095 exponential curve (Sheng macOS 27.3 scale)");
+        if(ok)setProperty("PongBrightnessScale","NT37705 DBV 1024..4095 exponential curve (visible floor, Sheng macOS 27.3 scale)");
         OSSafeReleaseNULL(marketing);OSSafeReleaseNULL(maximum);OSSafeReleaseNULL(minimum);
         OSSafeReleaseNULL(middle);OSSafeReleaseNULL(calibration);return ok;
     }
@@ -286,7 +287,7 @@ class PongBacklight : public IOService {
         OSDictionary *parameters=OSDictionary::withCapacity(2);
         const struct {const char *key;uint32_t minimum,maximum,value;} fields[]={
             {"brightness",0,board.maximum,shown},
-            {"BrightnessMilliNits",kMinMilliNits,kMaxNits*1000,milliNitsForLevel(shown)}};
+            {"BrightnessMilliNits",kVisibleMinMilliNits,kMaxNits*1000,milliNitsForLevel(shown)}};
         bool ok=parameters!=nullptr;
         for(const auto &field:fields)if(ok) {
             OSDictionary *item=OSDictionary::withCapacity(3);
@@ -381,6 +382,7 @@ class PongBacklight : public IOService {
         if (latest >> 63) {
             from = level; goal = clamped((latest >> 16) & 0xffff);
             fadeStart = nowNs(); fadeDuration = (latest & 0xffff) * 1000000ULL;
+            if (!inFlight) needVerification = false; // skip stale readback during active ramps
             retriedWrite = false;
             errorRetries = 0;
             retryAfter = 0;
@@ -432,10 +434,16 @@ class PongBacklight : public IOService {
                 }
                 timer->setTimeoutMS(1); return;
             } else if (operation == WriteLevel) {
-                writes++; needVerification = true;
-                // DMA completion retires the packet, not the panel's DBV
-                // latch. Let at least two 120 Hz scans pass before GET.
-                verifyAfter = nowNs() + 20000000ULL;
+                writes++;
+                level = sending;
+                if (!(__atomic_load_n(&request, __ATOMIC_ACQUIRE) >> 63)) {
+                    needVerification = true;
+                    // DMA completion retires the packet, not the panel's DBV
+                    // latch. Let at least two 120 Hz scans pass before GET.
+                    verifyAfter = nowNs() + 20000000ULL;
+                } else {
+                    needVerification = false;
+                }
             } else {
                 reads++;
                 if (operation == ReadVerify && reads <= 6u)
@@ -454,7 +462,9 @@ class PongBacklight : public IOService {
                         setProperty("PongBacklightError", "DBV not accepted");
                         IOLog("PongBacklight: DBV rejected wanted=%u measured=%u LP=%u; later requests remain available\n",
                               sending, returned, lowPowerWrite);
-                        from = goal = level; fadeDuration = 0;
+                        if (!(__atomic_load_n(&request, __ATOMIC_ACQUIRE) >> 63)) {
+                            from = goal = level; fadeDuration = 0;
+                        }
                     }
                 } else {
                     level = clamped(returned);
@@ -463,7 +473,8 @@ class PongBacklight : public IOService {
                     errorRetries = 0;
                 }
                 if (!published) { from = goal = level; publishFirst(); }
-                else if (!__atomic_load_n(&dark, __ATOMIC_ACQUIRE)) publishLevel();
+                else if (!__atomic_load_n(&dark, __ATOMIC_ACQUIRE) &&
+                         !(__atomic_load_n(&request, __ATOMIC_ACQUIRE) >> 63)) publishLevel();
                 needVerification = false;
                 setProperty("PongBrightnessReadback", returned, 32);
                 setProperty("PongBrightnessReadQuantum", readQuantum, 32);
@@ -471,6 +482,10 @@ class PongBacklight : public IOService {
             }
         }
         if (needVerification) {
+            if (__atomic_load_n(&request, __ATOMIC_ACQUIRE) >> 63) {
+                needVerification = false; // newer target supersedes obsolete readback
+                timer->setTimeoutUS(1); return;
+            }
             if (nowNs() < verifyAfter) { timer->setTimeoutMS(2); return; }
             if (!startRead(ReadVerify)) {
                 if (leaseBusy) { timer->setTimeoutMS(1); return; }
@@ -563,7 +578,7 @@ public:
         if (!brightness && !nits) return kIOReturnSuccess;
         const int32_t fixedNits=nits?(int32_t)nits->unsigned32BitValue():0;
         const uint32_t target = nits ? clamped(levelForNits(fixedNits)) :
-            ((int64_t)brightness->unsigned64BitValue() < 0 ? 0 :
+            ((int64_t)brightness->unsigned64BitValue() < 0 ? clamped(0) :
              clamped((uint64_t)brightness->unsigned64BitValue() > board.maximum ? board.maximum :
                      (uint32_t)brightness->unsigned64BitValue()));
         const uint64_t effMs = nits ? 0 : ms;
