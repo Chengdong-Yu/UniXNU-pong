@@ -46,6 +46,7 @@ unsigned int pmap_cache_attributes(ppnum_t);
 int pong_adsp_slpi_load_state(int on);
 bool pong_adsp_running(void);
 void sheng_als_hid_report_lux(uint32_t mlux) __attribute__((weak_import));
+void sheng_als_hid_report_rgb(int32_t r_milli, int32_t g_milli, int32_t b_milli) __attribute__((weak_import));
 }
 #include "ZizhanSlpiSensors.h"
 #include "ZizhanSlpiStd.h"
@@ -541,6 +542,7 @@ void snsEvent(const uint8_t *pb, uint32_t pbLen) {
                     for (int i = 0; i < 3; ++i) __atomic_store_n(&gRgb[i], zizhan_slpi_sensors::milli_from_f32(bits[i]), __ATOMIC_RELEASE);
                     const uint32_t n = __atomic_add_fetch(&gRgbSamples, 1u, __ATOMIC_RELAXED);
                     if (n == 1u) IOLog("PongSlpi: first rgb sample (%d,%d,%d)\n", gRgb[0], gRgb[1], gRgb[2]);
+                    if (&sheng_als_hid_report_rgb) sheng_als_hid_report_rgb(gRgb[0], gRgb[1], gRgb[2]);
                 } else if (gAccelFound && lo == gAccelLo && hi == gAccelHi && k >= 3) {
                     for (int i = 0; i < 3; ++i) __atomic_store_n(&gAccel[i], zizhan_slpi_sensors::milli_from_f32(bits[i]), __ATOMIC_RELEASE);
                     const uint32_t n = __atomic_add_fetch(&gAccelSamples, 1u, __ATOMIC_RELAXED);
