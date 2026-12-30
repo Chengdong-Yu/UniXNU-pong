@@ -7,8 +7,9 @@
 // - FastRPC sdsprpc-smd CB13 SID 0x0541 mapped via ArmSmmu4K stage-1 4K (IOVA 0x80100000).
 // - Firmware (pong-slpi, PSLZ) and ZSF1 sensor registry seed (pong-sensors-seed, PFSZ)
 //   loaded from /chosen/boot-payload; zero writes to Android partitions.
-// - Publishes live readings on IORegistry service "PongSensors" and forwards ambient_light
-//   (millilux) to ShengAlsHidService (IOHIDEventService 0xFF00/0x04) for CoreBrightness.
+// - Publishes live readings on IORegistry service "PongSensors" and forwards front
+//   ambient_light (millilux) to ShengAlsHidService (IOHIDEventService 0xFF00/0x04)
+//   for CoreBrightness.
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
@@ -25,11 +26,15 @@
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
 #include <string.h>
+#include <vm/memory_types.h>
 
 #include "../NativeUfs/SmmuTakeover.h"
 #include "../PongAdreno/ArmSmmu4K/ArmSmmu4KProgram.h"
 
 extern "C" {
+boolean_t pmap_valid_page(ppnum_t);
+void pmap_set_cache_attributes(ppnum_t, unsigned int);
+unsigned int pmap_cache_attributes(ppnum_t);
 #include "QcomGlink.h"
 #include "QcomMdt.h"
 #include "QcomRpmh.h"
@@ -51,6 +56,7 @@ constexpr uint64_t kSmem = 0x80900000ull, kSmemSize = 0x200000ull;
 constexpr uint64_t kMutex = 0x1f40000ull + 3ull * 0x1000ull;
 constexpr uint64_t kCmdDb = 0x80860000ull, kCmdDbSize = 0x20000ull;
 constexpr uint64_t kSlpiBase = 0x88000000ull, kSlpiSize = 0x1900000ull;
+constexpr uint64_t kMetaFallbackBase = 0x9ee00000ull, kMetaFallbackSize = 0x10000ull;
 constexpr uint64_t kSmmuBase = 0x15000000ull, kSmmuSize = 0x100000ull;
 constexpr uint32_t kPas = 12u, kRemote = 3u;
 constexpr uint32_t kItemIn = 481u, kItemOut = 430u, kItemCrash = 424u;
@@ -214,7 +220,7 @@ QcomSmp2p gP2p;
 int gStopEntry = -1;
 QcomGlink gGlink;
 QcomGlinkChannel *gIpcrtr = nullptr, *gFrpcCh = nullptr;
-uint8_t gIpcrtrStore[0x800 * 4];
+uint8_t gIpcrtrStore[0x4400 * 4];
 uint8_t gFrpcStore[0x400 * 4];
 bool gGlinkOn = false, gHelloSent = false, gPdmAnnounced = false, gInGlinkPoll = false;
 volatile uint32_t gPending = 0;
@@ -222,18 +228,30 @@ volatile int32_t gStage = 0, gErr = 0;
 OwnedBlob gFwBlob, gSeedBlob;
 IOService *gNode = nullptr;
 
+// QRTR RESUME_TX flow control queue (SLPI stops after 10 unanswered confirm_rx packets).
+struct PendingResume { bool valid; uint32_t dstNode, dstPort, srcPort; uint32_t payload[5]; };
+PendingResume gPendingResumes[8];
+uint32_t gQrtrResumes = 0;
+
 // Live sensor state (exported to PongSensors IORegistry node)
 uint32_t gSnsNode = 0xffffffffu, gSnsPort = 0, gSnsTxn = 0x100u, gSnsStage = 0;
+uint32_t gSnsInd = 0, gSnsResp = 0, gSeedFiles = 0;
 uint64_t gSnsNextMs = 0, gLastPubMs = 0;
-bool gAlsFound = false, gAccelFound = false, gGyroFound = false, gMagFound = false, gProxFound = false;
-bool gAlsOn = false, gAlsFallback = false, gAccelOn = false, gGyroOn = false, gMagOn = false, gProxOn = false;
-uint64_t gAlsLo, gAlsHi, gAccelLo, gAccelHi, gGyroLo, gGyroHi, gMagLo, gMagHi, gProxLo, gProxHi;
-uint32_t gAlsSamples, gAccelSamples, gGyroSamples, gMagSamples, gProxSamples;
-int32_t gAlsMlux, gAccel[3], gGyro[3], gMag[3], gProxNear;
+bool gAlsFound = false, gAlsBackFound = false, gRgbFound = false;
+bool gAccelFound = false, gGyroFound = false, gMagFound = false, gProxFound = false;
+bool gAlsOn = false, gAlsFallback = false, gAlsBackOn = false, gAlsBackFallback = false;
+bool gRgbOn = false, gAccelOn = false, gGyroOn = false, gMagOn = false, gProxOn = false;
+uint64_t gAlsLo, gAlsHi, gAlsBackLo, gAlsBackHi, gRgbLo, gRgbHi;
+uint64_t gAccelLo, gAccelHi, gGyroLo, gGyroHi, gMagLo, gMagHi, gProxLo, gProxHi;
+uint32_t gAlsSamples, gAlsBackSamples, gRgbSamples, gAccelSamples, gGyroSamples, gMagSamples, gProxSamples;
+int32_t gAlsMlux, gAlsBackMlux, gRgb[3], gAccel[3], gGyro[3], gMag[3], gProxNear;
 
 void setStage(int32_t st, int32_t err = 0) {
     __atomic_store_n(&gStage, st, __ATOMIC_RELEASE);
     if (err) __atomic_store_n(&gErr, err, __ATOMIC_RELEASE);
+    if (st < 0 || st >= 1) {
+        IOLog("PongSlpi: stage=%d err=%d\n", st, err);
+    }
 }
 
 void wake(uint32_t bits) {
@@ -313,41 +331,57 @@ bool pbNext(PbIn &in, uint32_t &field, uint32_t &wire, uint64_t &val, const uint
     field = uint32_t(key >> 3); wire = uint32_t(key & 7); ptr = nullptr; len = 0; val = 0;
     if (wire == 0) return var(val);
     if (wire == 1 || wire == 5) {
-        const uint32_t k = wire == 1 ? 8u : 4u;
-        if (in.at + k > in.n) return false;
-        for (uint32_t i = 0; i < k; ++i) val |= uint64_t(in.d[in.at + i]) << (8 * i);
-        in.at += k;
-        return true;
+        const uint32_t k = wire == 1 ? 8 : 4;
+        if (in.n - in.at < k) return false;
+        memcpy(&val, in.d + in.at, k); in.at += k; return true;
     }
     if (wire == 2) {
         uint64_t l;
-        if (!var(l) || in.at + l > in.n) return false;
-        ptr = in.d + in.at; len = uint32_t(l); in.at += uint32_t(l);
-        return true;
+        if (!var(l) || l > in.n - in.at) return false;
+        ptr = in.d + in.at; len = uint32_t(l); in.at += len; return true;
     }
     return false;
 }
 
-// ---- QRTR over GLINK IPCRTR ----
+// ---- QRTR over IPCRTR ----
 void glinkService();
-int qrtrSend(uint32_t type, uint32_t dstNode, uint32_t dstPort, uint32_t srcPort, const uint8_t *payload, uint32_t len) {
-    if (!gIpcrtr || len > 512) return QcomGlinkTooBig;
-    uint8_t pkt[32 + 512];
+int qrtrSend(uint32_t type, uint32_t dstNode, uint32_t dstPort, uint32_t srcPort, const uint8_t *body, uint32_t len) {
+    if (!gIpcrtr || !gIpcrtr->up) return QcomGlinkAgain;
+    const uint32_t pad = (4u - (len & 3u)) & 3u;
+    const uint32_t total = 32u + len + pad;
+    if (total > 0x7c0u) return -1;
+    static uint8_t pkt[0x800];
     const uint32_t h[8] = {1, type, kQrtrNodeApps, srcPort, 0, len, dstNode, dstPort};
     memcpy(pkt, h, 32);
-    if (len && payload) memcpy(pkt + 32, payload, len);
-    const uint32_t total = 32 + ((len + 3u) & ~3u);
-    if (total > 32 + len) memset(pkt + 32 + len, 0, total - (32 + len));
+    if (len) memcpy(pkt + 32, body, len);
+    if (pad) memset(pkt + 32 + len, 0, pad);
     return qcom_glink_send(&gGlink, gIpcrtr, pkt, total);
 }
+void flushPendingResumes() {
+    for (auto &r : gPendingResumes) {
+        if (!r.valid) continue;
+        const int rc = qrtrSend(7, r.dstNode, r.dstPort, r.srcPort,
+                                reinterpret_cast<const uint8_t *>(r.payload), sizeof(r.payload));
+        if (rc == QcomGlinkOk) { r.valid = false; ++gQrtrResumes; }
+    }
+}
 void qrtrSendHello() {
-    const uint32_t pkt[8] = {1, 2, kQrtrNodeApps, kQrtrPortCtrl, 0, 0, 0xffffffffu, kQrtrPortCtrl};
-    gHelloSent = qcom_glink_send(&gGlink, gIpcrtr, pkt, sizeof pkt) == QcomGlinkOk;
+    uint32_t pkt[8 + 5] = {};
+    pkt[0] = 1; pkt[1] = 2;
+    pkt[2] = kQrtrNodeApps; pkt[3] = kQrtrPortCtrl;
+    pkt[5] = 20;
+    pkt[6] = 0xffffffffu; pkt[7] = kQrtrPortCtrl;
+    pkt[8] = 2;
+    const int rc = qcom_glink_send(&gGlink, gIpcrtr, pkt, sizeof pkt);
+    gHelloSent = rc == QcomGlinkOk;
+    IOLog("PongSlpi: QRTR hello sent rc=%d\n", rc);
 }
 void pdmAnnounce() {
     const uint32_t c[5] = {4, 0x40, 0x101, kQrtrNodeApps, kPdmPort};
-    (void)qrtrSend(4, kSlpiNode, kQrtrPortCtrl, kQrtrPortCtrl, reinterpret_cast<const uint8_t *>(c), sizeof c);
-    gPdmAnnounced = true;
+    if (qrtrSend(4, kSlpiNode, kQrtrPortCtrl, kQrtrPortCtrl, reinterpret_cast<const uint8_t *>(c), sizeof c) == QcomGlinkOk) {
+        gPdmAnnounced = true;
+        IOLog("PongSlpi: pd-mapper announced on 0x%x\n", kPdmPort);
+    }
 }
 void pdmHandle(uint32_t srcNode, uint32_t srcPort, const uint8_t *q, uint32_t n) {
     if (n < 7) return;
@@ -391,6 +425,7 @@ void pdmHandle(uint32_t srcNode, uint32_t srcPort, const uint8_t *q, uint32_t n)
     r[0] = 2; r[1] = uint8_t(txn); r[2] = uint8_t(txn >> 8); r[3] = uint8_t(msg); r[4] = uint8_t(msg >> 8);
     r[5] = uint8_t(o - 7); r[6] = uint8_t((o - 7) >> 8);
     (void)qrtrSend(1, srcNode, srcPort, kPdmPort, r, o);
+    IOLog("PongSlpi: pd-mapper req msg=0x%x name='%s' -> %u domain(s)\n", msg, name, total);
 }
 
 // ---- QSH / SEE Sensor Client ----
@@ -435,23 +470,8 @@ void snsStream(uint64_t lo, uint64_t hi, uint32_t rateBits, bool &on) {
     pbF32(m, 1, rateBits);
     if (snsSend(lo, hi, 513, m.b, m.n)) on = true;
 }
-void snsData(const uint8_t *q, uint32_t n) {
-    if (n < 7 || q[0] != 4) return;
-    const uint16_t len = uint16_t(q[5] | (q[6] << 8));
-    if (7u + len > n) return;
-    const uint8_t *pb = nullptr;
-    uint32_t pbLen = 0;
-    for (uint32_t at = 7; at + 3 <= 7u + len;) {
-        const uint8_t t = q[at];
-        const uint16_t l = uint16_t(q[at + 1] | (q[at + 2] << 8));
-        if (at + 3 + l > 7u + len) break;
-        if (t == 0x01 && l >= 2) {
-            const uint16_t pl = uint16_t(q[at + 3] | (q[at + 4] << 8));
-            if (pl <= l - 2) { pb = q + at + 5; pbLen = pl; }
-        }
-        at += 3 + l;
-    }
-    if (!pb) return;
+void snsEvent(const uint8_t *pb, uint32_t pbLen) {
+    if (!pb || !pbLen) return;
     PbIn top = {pb, pbLen, 0};
     uint32_t f, w, l; uint64_t v; const uint8_t *p;
     uint64_t lo = 0, hi = 0;
@@ -471,7 +491,7 @@ void snsData(const uint8_t *q, uint32_t n) {
             }
             if (msgId == 768 && msg && lo == kSuid && hi == kSuid) {
                 PbIn s = {msg, msgLen, 0}; uint32_t sf, sw, sl; uint64_t sv; const uint8_t *sp;
-                char type[40] = ""; uint64_t flo = 0, fhi = 0; unsigned count = 0;
+                char type[48] = ""; uint64_t flo = 0, fhi = 0; unsigned count = 0;
                 while (pbNext(s, sf, sw, sv, sp, sl)) {
                     if (sf == 1 && sw == 2) { const uint32_t k = sl < sizeof type - 1 ? sl : sizeof type - 1; memcpy(type, sp, k); type[k] = 0; }
                     if (sf == 2 && sw == 2) {
@@ -481,8 +501,12 @@ void snsData(const uint8_t *q, uint32_t n) {
                         if (!count++) { flo = a; fhi = b; }
                     }
                 }
+                IOLog("PongSlpi: suid '%s' count=%u first=%016llx%016llx\n",
+                      type, count, (unsigned long long)fhi, (unsigned long long)flo);
                 if (count) {
                     if (!strcmp(type, "ambient_light") && !gAlsFound) { gAlsFound = true; gAlsLo = flo; gAlsHi = fhi; }
+                    else if (!strcmp(type, "ambient_light_back") && !gAlsBackFound) { gAlsBackFound = true; gAlsBackLo = flo; gAlsBackHi = fhi; }
+                    else if (!strcmp(type, "rgb") && !gRgbFound) { gRgbFound = true; gRgbLo = flo; gRgbHi = fhi; }
                     else if (!strcmp(type, "accel") && !gAccelFound) { gAccelFound = true; gAccelLo = flo; gAccelHi = fhi; }
                     else if (!strcmp(type, "gyro") && !gGyroFound) { gGyroFound = true; gGyroLo = flo; gGyroHi = fhi; }
                     else if (!strcmp(type, "mag") && !gMagFound) { gMagFound = true; gMagLo = flo; gMagHi = fhi; }
@@ -502,56 +526,143 @@ void snsData(const uint8_t *q, uint32_t n) {
                     const int32_t mlux = zizhan_slpi_sensors::milli_from_f32(bits[0]);
                     if (mlux >= 0) {
                         __atomic_store_n(&gAlsMlux, mlux, __ATOMIC_RELEASE);
-                        __atomic_add_fetch(&gAlsSamples, 1u, __ATOMIC_RELAXED);
+                        const uint32_t n = __atomic_add_fetch(&gAlsSamples, 1u, __ATOMIC_RELAXED);
+                        if (n == 1u) IOLog("PongSlpi: first ambient_light sample mlux=%d\n", mlux);
                         if (&sheng_als_hid_report_lux) sheng_als_hid_report_lux(uint32_t(mlux));
                     }
+                } else if (gAlsBackFound && lo == gAlsBackLo && hi == gAlsBackHi) {
+                    const int32_t mlux = zizhan_slpi_sensors::milli_from_f32(bits[0]);
+                    if (mlux >= 0) {
+                        __atomic_store_n(&gAlsBackMlux, mlux, __ATOMIC_RELEASE);
+                        const uint32_t n = __atomic_add_fetch(&gAlsBackSamples, 1u, __ATOMIC_RELAXED);
+                        if (n == 1u) IOLog("PongSlpi: first ambient_light_back sample mlux=%d\n", mlux);
+                    }
+                } else if (gRgbFound && lo == gRgbLo && hi == gRgbHi && k >= 3) {
+                    for (int i = 0; i < 3; ++i) __atomic_store_n(&gRgb[i], zizhan_slpi_sensors::milli_from_f32(bits[i]), __ATOMIC_RELEASE);
+                    const uint32_t n = __atomic_add_fetch(&gRgbSamples, 1u, __ATOMIC_RELAXED);
+                    if (n == 1u) IOLog("PongSlpi: first rgb sample (%d,%d,%d)\n", gRgb[0], gRgb[1], gRgb[2]);
                 } else if (gAccelFound && lo == gAccelLo && hi == gAccelHi && k >= 3) {
                     for (int i = 0; i < 3; ++i) __atomic_store_n(&gAccel[i], zizhan_slpi_sensors::milli_from_f32(bits[i]), __ATOMIC_RELEASE);
-                    __atomic_add_fetch(&gAccelSamples, 1u, __ATOMIC_RELAXED);
+                    const uint32_t n = __atomic_add_fetch(&gAccelSamples, 1u, __ATOMIC_RELAXED);
+                    if (n == 1u) IOLog("PongSlpi: first accel sample (%d,%d,%d)\n", gAccel[0], gAccel[1], gAccel[2]);
                 } else if (gGyroFound && lo == gGyroLo && hi == gGyroHi && k >= 3) {
                     for (int i = 0; i < 3; ++i) __atomic_store_n(&gGyro[i], zizhan_slpi_sensors::milli_from_f32(bits[i]), __ATOMIC_RELEASE);
-                    __atomic_add_fetch(&gGyroSamples, 1u, __ATOMIC_RELAXED);
+                    const uint32_t n = __atomic_add_fetch(&gGyroSamples, 1u, __ATOMIC_RELAXED);
+                    if (n == 1u) IOLog("PongSlpi: first gyro sample (%d,%d,%d)\n", gGyro[0], gGyro[1], gGyro[2]);
                 } else if (gMagFound && lo == gMagLo && hi == gMagHi && k >= 3) {
                     for (int i = 0; i < 3; ++i) __atomic_store_n(&gMag[i], zizhan_slpi_sensors::milli_from_f32(bits[i]), __ATOMIC_RELEASE);
-                    __atomic_add_fetch(&gMagSamples, 1u, __ATOMIC_RELAXED);
+                    const uint32_t n = __atomic_add_fetch(&gMagSamples, 1u, __ATOMIC_RELAXED);
+                    if (n == 1u) IOLog("PongSlpi: first mag sample (%d,%d,%d)\n", gMag[0], gMag[1], gMag[2]);
                 } else if (gProxFound && lo == gProxLo && hi == gProxHi) {
                     const int32_t dm = zizhan_slpi_sensors::milli_from_f32(bits[0]);
                     __atomic_store_n(&gProxNear, zizhan_slpi_sensors::proximity_is_near(msgId, 0, dm) ? 1 : 0, __ATOMIC_RELEASE);
-                    __atomic_add_fetch(&gProxSamples, 1u, __ATOMIC_RELAXED);
+                    const uint32_t n = __atomic_add_fetch(&gProxSamples, 1u, __ATOMIC_RELAXED);
+                    if (n == 1u) IOLog("PongSlpi: first proximity sample near=%d\n", gProxNear);
                 }
             } else if ((msgId == 769 || msgId == 1031) && msg && gProxFound && lo == gProxLo && hi == gProxHi) {
                 PbIn s2 = {msg, msgLen, 0}; uint32_t f3, w3, l3; uint64_t v3; const uint8_t *p3; uint32_t evType = 0;
                 while (pbNext(s2, f3, w3, v3, p3, l3)) if (f3 == 1 && w3 == 0) evType = uint32_t(v3);
                 __atomic_store_n(&gProxNear, zizhan_slpi_sensors::proximity_is_near(msgId, evType, 0) ? 1 : 0, __ATOMIC_RELEASE);
-                __atomic_add_fetch(&gProxSamples, 1u, __ATOMIC_RELAXED);
-            } else if (msgId == 771 && gAlsFound && lo == gAlsLo && hi == gAlsHi && !gAlsFallback) {
-                gAlsFallback = true;
-                gAlsOn = false;
-                snsStream(gAlsLo, gAlsHi, 0x40000000u /* 2 Hz */, gAlsOn);
+                const uint32_t n = __atomic_add_fetch(&gProxSamples, 1u, __ATOMIC_RELAXED);
+                if (n == 1u) IOLog("PongSlpi: first proximity event near=%d\n", gProxNear);
+            } else if (msgId == 771) {
+                if (gAlsFound && lo == gAlsLo && hi == gAlsHi && !gAlsFallback) {
+                    gAlsFallback = true; gAlsOn = false;
+                    snsStream(gAlsLo, gAlsHi, 0x40000000u /* 2 Hz */, gAlsOn);
+                } else if (gAlsBackFound && lo == gAlsBackLo && hi == gAlsBackHi && !gAlsBackFallback) {
+                    gAlsBackFallback = true; gAlsBackOn = false;
+                    snsStream(gAlsBackLo, gAlsBackHi, 0x40000000u /* 2 Hz */, gAlsBackOn);
+                }
             }
         }
     }
 }
+void snsData(const uint8_t *q, uint32_t n) {
+    if (n < 7) return;
+    const uint8_t type = q[0];
+    const uint16_t msg = uint16_t(q[3] | (q[4] << 8));
+    const uint16_t len = uint16_t(q[5] | (q[6] << 8));
+    if (7u + len > n) return;
+    if (type == 2) {
+        ++gSnsResp;
+        uint16_t result = 0xffffu, err = 0xffffu;
+        for (uint32_t at = 7; at + 3 <= 7u + len;) {
+            const uint8_t t = q[at];
+            const uint16_t l = uint16_t(q[at + 1] | (q[at + 2] << 8));
+            if (at + 3 + l > 7u + len) break;
+            if (t == 0x02 && l >= 4) { memcpy(&result, q + at + 3, 2); memcpy(&err, q + at + 5, 2); }
+            at += 3 + l;
+        }
+        if (result || gSnsResp <= 12) {
+            IOLog("PongSlpi: sns resp msg=0x%x result=%u err=%u\n", msg, result, err);
+        }
+        return;
+    }
+    if (type != 4) return;
+    for (uint32_t at = 7; at + 3 <= 7u + len;) {
+        const uint8_t t = q[at];
+        const uint16_t l = uint16_t(q[at + 1] | (q[at + 2] << 8));
+        if (at + 3 + l > 7u + len) break;
+        const uint8_t *v = q + at + 3;
+        if ((msg == 0x21 && t == 0x01 && l >= 2) || (msg == 0x22 && t == 0x02 && l >= 2)) {
+            uint16_t pl = 0;
+            memcpy(&pl, v, 2);
+            if (2u + pl <= l) {
+                snsEvent(v + 2, pl);
+                ++gSnsInd;
+            }
+        }
+        at += 3 + l;
+    }
+}
 
 void ipcrtrState(void *, QcomGlinkChannel *, int up) {
+    IOLog("PongSlpi: GLINK IPCRTR %s\n", up ? "up" : "down");
     if (up && !gHelloSent) qrtrSendHello();
-    if (up && !gPdmAnnounced) pdmAnnounce();
+    if (up && gHelloSent && !gPdmAnnounced) pdmAnnounce();
 }
 void ipcrtrReceive(void *, QcomGlinkChannel *, const uint8_t *d, uint32_t n) {
     if (n < 32) return;
     uint32_t h[8];
     memcpy(h, d, 32);
     if (h[0] != 1) return;
+    /* Flow control: answer confirm_rx with RESUME_TX (7) for the target port. */
+    if (h[4]) {
+        const uint32_t resume[5] = {7, h[6], h[7], 0, 0};
+        const int rrc = qrtrSend(7, h[2], h[3], h[7], reinterpret_cast<const uint8_t *>(resume), sizeof(resume));
+        if (rrc == QcomGlinkOk) {
+            ++gQrtrResumes;
+        } else if (rrc == QcomGlinkAgain) {
+            for (auto &r : gPendingResumes) {
+                if (!r.valid) {
+                    r.valid = true; r.dstNode = h[2]; r.dstPort = h[3]; r.srcPort = h[7];
+                    memcpy(r.payload, resume, sizeof(resume));
+                    break;
+                }
+            }
+        }
+    }
     if (h[1] == 1) { // DATA
         if (h[7] == kPdmPort && h[5] <= n - 32) pdmHandle(h[2], h[3], d + 32, h[5]);
         else if (h[7] == kSnsClientPort && h[5] <= n - 32) snsData(d + 32, h[5]);
         return;
     }
-    if (h[1] == 2 && !gHelloSent) qrtrSendHello();
-    if (h[1] == 4 && h[5] >= 20 && n >= 52) {
-        uint32_t c[5];
-        memcpy(c, d + 32, 20);
-        if (c[0] == 4 && c[1] == kSnsService) { gSnsNode = c[3]; gSnsPort = c[4]; gSnsNextMs = 0; }
+    if (h[1] == 2) {
+        if (!gHelloSent) qrtrSendHello();
+        if (gHelloSent && !gPdmAnnounced) pdmAnnounce();
+        return;
+    }
+    uint32_t c[5] = {};
+    const uint32_t copyLen = (n - 32 < sizeof c) ? (n - 32) : uint32_t(sizeof c);
+    memcpy(c, d + 32, copyLen);
+    static unsigned ctlLogs = 0;
+    if (ctlLogs++ < 40) {
+        IOLog("PongSlpi: qrtr ctrl type=%u from %u:%x cmd=%u svc=%u inst=%#x node=%u port=%#x\n",
+              h[1], h[2], h[3], c[0], c[1], c[2], c[3], c[4]);
+    }
+    if (h[1] == 4 && c[0] == 4 && c[1] == kSnsService) {
+        gSnsNode = c[3]; gSnsPort = c[4]; gSnsNextMs = 0;
+        IOLog("PongSlpi: SSC service %u discovered at %u:%x\n", kSnsService, gSnsNode, gSnsPort);
     }
 }
 
@@ -562,6 +673,7 @@ uint8_t *bufVa = nullptr;
 uint64_t bufPa = 0;
 uint32_t cbBank = 0, smmuPages = 0;
 bool up = false, done = false, serving = false;
+bool initTried = false, rootOk = false, snsOk = false;
 uint64_t upMs = 0, ctxSeq = 1, lastCtx = 0;
 int32_t callTid = int32_t(kTgid);
 uint32_t curPd = 2;
@@ -586,41 +698,80 @@ bool setupDmaAndSmmu() {
     const auto flags = IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryHostPhysicallyContiguous);
     bufDesc = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, flags, kFrpcBytes, PAGE_SIZE);
     tblDesc = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, flags, kFrpcTableBytes, PAGE_SIZE);
-    if (!bufDesc || !tblDesc || bufDesc->prepare() != kIOReturnSuccess || tblDesc->prepare() != kIOReturnSuccess) return false;
+    if (!bufDesc || !tblDesc || bufDesc->prepare() != kIOReturnSuccess || tblDesc->prepare() != kIOReturnSuccess) {
+        IOLog("PongSlpi: FastRPC DMA alloc/prepare failed\n");
+        return false;
+    }
     IOByteCount bLen = 0, tLen = 0;
     bufPa = bufDesc->getPhysicalSegment(0, &bLen, kIOMemoryMapperNone);
     const uint64_t tblPa = tblDesc->getPhysicalSegment(0, &tLen, kIOMemoryMapperNone);
-    if (!bufPa || !tblPa || bLen < kFrpcBytes || tLen < kFrpcTableBytes || (bufPa & 4095) || (tblPa & 4095)) return false;
+    if (!bufPa || !tblPa || bLen < kFrpcBytes || tLen < kFrpcTableBytes || (bufPa & 4095) || (tblPa & 4095) ||
+        bufPa + kFrpcBytes >= (1ull << 36) || tblPa + kFrpcTableBytes >= (1ull << 36)) {
+        IOLog("PongSlpi: FastRPC DMA PA invalid bufPa=%#llx tblPa=%#llx\n",
+              (unsigned long long)bufPa, (unsigned long long)tblPa);
+        return false;
+    }
     bufVa = static_cast<uint8_t *>(bufDesc->getBytesNoCopy());
     uint8_t *tblVa = static_cast<uint8_t *>(tblDesc->getBytesNoCopy());
     bzero(bufVa, kFrpcBytes);
     bzero(tblVa, kFrpcTableBytes);
     cleanToPoc(bufVa, kFrpcBytes);
     cleanToPoc(tblVa, kFrpcTableBytes);
-    if (!gSmmu.open(kSmmuBase, kSmmuSize)) return false;
+    for (uint64_t off = 0; off < kFrpcBytes; off += PAGE_SIZE) {
+        if (!pmap_valid_page(ppnum_t((bufPa + off) >> PAGE_SHIFT))) {
+            IOLog("PongSlpi: FastRPC DMA invalid page pa=%#llx\n", (unsigned long long)(bufPa + off));
+            return false;
+        }
+        pmap_set_cache_attributes(ppnum_t((bufPa + off) >> PAGE_SHIFT), VM_WIMG_WCOMB);
+        if ((pmap_cache_attributes(ppnum_t((bufPa + off) >> PAGE_SHIFT)) & VM_WIMG_MASK) != VM_WIMG_WCOMB) {
+            IOLog("PongSlpi: FastRPC DMA WC attr failed pa=%#llx\n", (unsigned long long)(bufPa + off));
+            return false;
+        }
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (!gSmmu.open(kSmmuBase, kSmmuSize)) { IOLog("PongSlpi: SMMU map failed\n"); return false; }
     struct Lease { bool h; Lease() : h(pong_smmu_lease_lock()) {} ~Lease() { if (h) pong_smmu_lease_unlock(); } } lease;
+    if (!lease.h) { IOLog("PongSlpi: SMMU lease lock failed\n"); return false; }
     auto plan = planUfsSmmu(uint16_t(kFrpcSid), kFrpcIova, kFrpcBytes, [](unsigned o) { return gSmmu.r(o); }, 78, 120);
+    IOLog("PongSlpi: FastRPC SMMU plan sid=%#x slot=%u bank=%u reuse=%u migrate=%u err=%s\n",
+          kFrpcSid, plan.slot, plan.bank, plan.reuse ? 1u : 0u, plan.migrate ? 1u : 0u, plan.error ? plan.error : "none");
     if (plan.error) return false;
     ArmSmmu4KConfig bc = {32, 36, tblPa, uint32_t(kFrpcBytes / 4096)};
     ArmSmmu4KRange rng = {kFrpcIova, bufPa, kFrpcBytes, 3, 0, 2};
     ArmSmmu4KResult br = {};
-    if (ArmSmmu4KBuild(&bc, &rng, 1, reinterpret_cast<uint64_t *>(tblVa), kFrpcTableBytes / 4096, &br) != ArmSmmu4KSuccess) return false;
+    const auto built = ArmSmmu4KBuild(&bc, &rng, 1, reinterpret_cast<uint64_t *>(tblVa), kFrpcTableBytes / 4096, &br);
+    if (built != ArmSmmu4KSuccess) {
+        IOLog("PongSlpi: FastRPC SMMU table build failed status=%u\n", unsigned(built));
+        return false;
+    }
     ArmSmmu4KContextConfig cc = {};
     cc.lower = &bc; cc.lower_tables = &br; cc.id0 = gSmmu.r(0x20); cc.id2 = gSmmu.r(0x28);
+    cc.asid = kFrpcSid; cc.coherent_walk = 1; cc.polled_faults = 1; cc.ignore_top_byte = 1; cc.shared_asid = 1;
+    cleanToPoc(tblVa, size_t(br.table_pages) * 4096u);
     ArmSmmu4KIo io = {nullptr, gSmmu.bytes, smmuR32, smmuR64, smmuW32, smmuW64, smmuBar, 1};
     ArmSmmu4KProgramResult pr = {};
-    if (ArmSmmu4KProgramDisabledContext(&io, plan.bank, &cc, 20000, &pr) != ArmSmmu4KSuccess) return false;
+    const auto st = ArmSmmu4KProgramDisabledContext(&io, plan.bank, &cc, 20000, &pr);
+    if (st != ArmSmmu4KSuccess) {
+        IOLog("PongSlpi: FastRPC SMMU program bank=%u failed status=%u phase=%u fsr=%#x\n",
+              plan.bank, unsigned(st), pr.phase, pr.fault_status);
+        return false;
+    }
     gSmmu.w(0xc00 + 4 * plan.slot, plan.bank);
     if (!plan.migrate && !plan.reuse) gSmmu.w(0x800 + 4 * plan.slot, 0x80000000u | kFrpcSid);
-    if (gSmmu.r(0xc00 + 4 * plan.slot) != plan.bank || gSmmu.r(0x800 + 4 * plan.slot) != (0x80000000u | kFrpcSid)) return false;
+    if (gSmmu.r(0xc00 + 4 * plan.slot) != plan.bank || gSmmu.r(0x800 + 4 * plan.slot) != (0x80000000u | kFrpcSid)) {
+        IOLog("PongSlpi: FastRPC SMMU readback mismatch\n");
+        return false;
+    }
     cbBank = plan.bank;
     smmuPages = plan.pages;
+    IOLog("PongSlpi: FastRPC SMMU OK bank=%u slot=%u bufPa=%#llx iova=%#llx\n",
+          cbBank, plan.slot, (unsigned long long)bufPa, (unsigned long long)kFrpcIova);
     return true;
 }
 
 void *fsAlloc(uint32_t n) { return IOMallocData(n); }
 void fsFree(void *p, uint32_t n) { if (p) IOFreeData(p, n); }
-void fsLog(const char *) {}
+void fsLog(const char *s) { if (s && s[0]) IOLog("PongSlpi[std]: %s\n", s); }
 void fsSetup() {
     if (fsReady) return;
     fsReady = true;
@@ -628,14 +779,21 @@ void fsSetup() {
     fs.alloc = fsAlloc;
     fs.release = fsFree;
     fs.print = fsLog;
-    fs.ramLimit = 4u * 1024u * 1024u;
+    fs.ramLimit = 16u * 1024u * 1024u;
     if (gSeedBlob.data && gSeedBlob.size) {
         unsigned files = 0;
-        (void)zizhan_slpi_std::mountSeed(fs, gSeedBlob.data, gSeedBlob.size, &files);
+        const bool ok = zizhan_slpi_std::mountSeed(fs, gSeedBlob.data, gSeedBlob.size, &files);
+        gSeedFiles = files;
+        IOLog("PongSlpi: mounted ZSF1 seed ok=%u files=%u bytes=%u\n", ok ? 1u : 0u, files, gSeedBlob.size);
+    } else {
+        IOLog("PongSlpi: warning - pong-sensors-seed missing\n");
     }
 }
 
-void state(void *, QcomGlinkChannel *, int u) { up = u != 0; if (up) upMs = nowMs(); }
+void state(void *, QcomGlinkChannel *, int u) {
+    up = u != 0; upMs = nowMs();
+    IOLog("PongSlpi: fastrpc channel %s\n", up ? "up" : "down");
+}
 void rx(void *, QcomGlinkChannel *, const uint8_t *d, uint32_t n) {
     if (n < 12) return;
     uint64_t ctx = 0; int32_t ret = 0;
@@ -655,7 +813,7 @@ void serviceListeners();
 int invokeAt(uint64_t base, uint32_t clientId, uint32_t handle, uint32_t s, const Arg *in, unsigned nin, Arg *out, unsigned nout, uint32_t timeoutMs) {
     const unsigned n = nin + nout;
     if (n > 16 || !bufVa) return -2;
-    const uint64_t meta = 40ull * n;
+    const uint64_t meta = (16ull + 8ull + 16ull) * uint64_t(n) + 8ull * 16ull + 4ull * 64ull + 4ull;
     bzero(bufVa + base, (meta + 3) & ~3ull);
     uint64_t off = base + ((meta + 127) & ~127ull), at[16] = {};
     for (unsigned i = 0; i < n; ++i) {
@@ -721,51 +879,81 @@ bool next2(Listener &l, uint32_t rctx, int32_t result, uint32_t replyLen) {
     }
     return l.armed;
 }
-bool attach(Listener &l) {
+bool registerDefault(Listener &l) {
+    static const char name[] = "adsp_default_listener";
+    static uint8_t dlerr[256];
+    uint32_t prim[2] = {uint32_t(sizeof name), uint32_t(sizeof dlerr)}, outPrim[2] = {0, 0xffffffffu};
+    Arg in[2] = {{prim, 8}, {const_cast<char *>(name), uint32_t(sizeof name)}},
+        out[2] = {{outPrim, 8}, {dlerr, uint32_t(sizeof dlerr)}};
     curPd = l.pd;
     callTid = int32_t(kTgid);
-    if (l.pd == 2) {
-        uint32_t inP[2] = {0, 0}, outP[2] = {};
-        char name[] = "sensorspd";
-        Arg in[2] = {{inP, 8}, {name, uint32_t(sizeof name)}}, out[1] = {{outP, 8}};
-        if (invokeAt(0, l.client, 0, sc(0, 2, 1), in, 2, out, 1, 2000) != 0) return false;
+    int r = invokeAt(0, l.client, 0, sc(0, 2, 2), in, 2, out, 2, 5000);
+    dlerr[sizeof dlerr - 1] = 0;
+    IOLog("PongSlpi: FastRPC %s open %s rc=%d handle=%#x err=%d [%.60s]\n",
+          l.name, name, r, outPrim[0], int32_t(outPrim[1]), reinterpret_cast<const char *>(dlerr));
+    if (r || outPrim[1]) return false;
+    curPd = l.pd;
+    r = invokeAt(0, l.client, outPrim[0], sc(0, 0, 0), nullptr, 0, nullptr, 0, 5000);
+    IOLog("PongSlpi: FastRPC %s default_listener_register rc=%d\n", l.name, r);
+    return r == 0;
+}
+bool attach(Listener &l) {
+    int32_t id = int32_t(l.client);
+    Arg a = {&id, 4};
+    curPd = l.pd;
+    callTid = int32_t(kTgid);
+    const int r = invokeAt(0, 0, 1, sc(0, 1, 0), &a, 1, nullptr, 0, 3000);
+    if (r != 0) {
+        IOLog("PongSlpi: FastRPC %s pd attach rc=%d (%#x)\n", l.name, r, uint32_t(r));
+        return false;
     }
-    if (invokeAt(0, l.client, 3, sc(0, 0, 0), nullptr, 0, nullptr, 0, 2000) != 0) return false;
-    if (!next2(l, 0, 0, 0)) return false;
-    l.registered = true;
-    return true;
+    IOLog("PongSlpi: FastRPC %s pd attached\n", l.name);
+    curPd = l.pd;
+    callTid = int32_t(l.client + 0x100);
+    const int r2 = invokeAt(0, l.client, 3, sc(3, 0, 0), nullptr, 0, nullptr, 0, 3000);
+    callTid = int32_t(kTgid);
+    IOLog("PongSlpi: FastRPC %s listener_init2 rc=%d\n", l.name, r2);
+    if (r2 != 0 || !next2(l, 0, -1, 0)) return false;
+    l.registered = registerDefault(l);
+    IOLog("PongSlpi: FastRPC listener %s registered=%u\n", l.name, l.registered ? 1u : 0u);
+    return l.registered;
 }
 void serveOne(Listener &l) {
+    static uint8_t inCopy[kSeqCap];
+    static unsigned openLogs = 0;
     uint32_t outPrim[4] = {};
-    if (!l.at[2] || !l.at[3]) { (void)next2(l, 0, 0, 0); return; }
+    if (!l.at[2] || !l.at[3]) { (void)next2(l, 0, -1, 0); return; }
     memcpy(outPrim, bufVa + l.at[2], 16);
     const uint32_t rctx = outPrim[0], handle = outPrim[1], rsc = outPrim[2], need = outPrim[3];
-    const uint32_t method = rsc >> 24, nin = (rsc >> 16) & 0xffu, nout = (rsc >> 8) & 0xffu;
-    if (nin > 16 || nout > 16 || need > kSeqCap) { (void)next2(l, rctx, 0xe, 0); return; }
-    memcpy(replyBuf, bufVa + l.at[3], need);
+    uint32_t method = (rsc >> 24) & 0x1fu;
+    const uint32_t nin = (rsc >> 16) & 0xffu, nout = (rsc >> 8) & 0xffu;
+    if (nin > 16 || nout > 16 || need > kSeqCap) { (void)next2(l, rctx, 0x14, 0); return; }
+    memcpy(inCopy, bufVa + l.at[3], need);
     uint8_t *inP[16] = {}, *outP[16] = {};
     uint32_t inLen[16] = {}, outLen[16] = {};
     uint32_t pos = 0;
     bool bad = false;
     for (unsigned i = 0; i < nin; ++i) {
         if (pos + 4 > need) { bad = true; break; }
-        memcpy(&inLen[i], replyBuf + pos, 4); pos += 4;
+        memcpy(&inLen[i], inCopy + pos, 4); pos += 4;
         if (inLen[i]) {
             pos = (pos + 7u) & ~7u;
-            if (pos + inLen[i] > need) { bad = true; break; }
-            inP[i] = replyBuf + pos;
+            if (pos > need || inLen[i] > need - pos) { bad = true; break; }
+            inP[i] = inCopy + pos;
             pos += inLen[i];
         }
     }
-    uint32_t rpos = 0;
     for (unsigned i = 0; i < nout && !bad; ++i) {
         if (pos + 4 > need) { bad = true; break; }
-        memcpy(&outLen[i], replyBuf + pos, 4); pos += 4;
+        memcpy(&outLen[i], inCopy + pos, 4); pos += 4;
+    }
+    uint32_t rpos = 0;
+    for (unsigned i = 0; i < nout && !bad; ++i) {
         if (rpos + 4 > kReplyCap) { bad = true; break; }
         memcpy(replyBuf + rpos, &outLen[i], 4); rpos += 4;
         if (outLen[i]) {
             rpos = (rpos + 7u) & ~7u;
-            if (rpos + outLen[i] > kReplyCap) { bad = true; break; }
+            if (rpos > kReplyCap || outLen[i] > kReplyCap - rpos) { bad = true; break; }
             outP[i] = replyBuf + rpos;
             memset(outP[i], 0, outLen[i]);
             rpos += outLen[i];
@@ -785,14 +973,19 @@ void serveOne(Listener &l) {
         put32(0, 0, isStd ? kStdHandle : 0);
         put32(0, 1, isStd ? 0 : 0x3eu);
         result = isStd ? 0 : 0x3eu;
+        IOLog("PongSlpi: FastRPC %s open module '%s' -> %d\n", l.name, str(1), result);
     } else if (handle == 0 && method == 1) {
         result = 0;
     } else if (handle == kStdHandle) {
-        uint32_t m = method;
-        if (m == 31 && inP[0] && inLen[0] >= 4) memcpy(&m, inP[0], 4);
+        if (method == 31 && inP[0] && inLen[0] >= 4) memcpy(&method, inP[0], 4);
         fsSetup();
         const zizhan_slpi_std::Call call{inP, inLen, nin, outP, outLen, nout};
-        result = zizhan_slpi_std::invoke(fs, m, call);
+        result = zizhan_slpi_std::invoke(fs, method, call);
+        if ((method == 0 || method == 19 || (result && method != 4 && method != 5 && method != 28 && method != 3 && method != 10 && method != 12)) && openLogs < 24) {
+            ++openLogs;
+            const char *name = method == 19 ? str(3) : str(1);
+            IOLog("PongSlpi: apps_std %s(%u) [%.96s] -> %d\n", zizhan_slpi_std::methodName(method), method, name, result);
+        }
     }
     (void)next2(l, rctx, result, result ? 0 : rpos);
 }
@@ -804,28 +997,32 @@ void serviceListeners() {
         if (l.armed && takeDone(l.ctx, &ret)) {
             l.armed = false;
             if (ret == 0) serveOne(l);
+            else (void)next2(l, 0, -1, 0);
         }
     }
     serving = false;
 }
 void step() {
     if (!up || done) return;
-    static bool initTried = false, rootOk = false, snsOk = false;
-    static uint64_t nextRetryMs = 0;
-    static unsigned tries = 0;
+    static uint64_t nextRootMs = 0, nextSnsMs = 0;
+    static unsigned rootTries = 0, snsTries = 0;
     if (!initTried) {
         initTried = true;
         if (!setupDmaAndSmmu()) { done = true; return; }
         fsSetup();
     }
-    if (!rootOk) rootOk = attach(gL[0]);
-    if (!snsOk && nowMs() >= nextRetryMs && tries < 40) {
-        ++tries;
-        nextRetryMs = nowMs() + 500;
+    const uint64_t now = nowMs();
+    if (!rootOk && now >= nextRootMs && rootTries < 20) {
+        ++rootTries;
+        nextRootMs = now + 500;
+        rootOk = attach(gL[0]);
+    }
+    if (!snsOk && now >= nextSnsMs && snsTries < 40) {
+        ++snsTries;
+        nextSnsMs = now + 500;
         snsOk = attach(gL[1]);
     }
     serviceListeners();
-    if (rootOk && (snsOk || tries >= 40)) { /* keep serving listeners */ }
 }
 } // namespace frpc
 
@@ -837,6 +1034,7 @@ void glinkService() {
     }
     gInGlinkPoll = true;
     qcom_glink_poll(&gGlink);
+    flushPendingResumes();
     gInGlinkPoll = false;
 }
 
@@ -850,11 +1048,14 @@ void glinkStart() {
     uint32_t dSz = 0, tSz = 0;
     volatile uint8_t *desc = smemItem(kItemGlinkDesc, &dSz);
     volatile uint8_t *tx = smemItem(kItemGlinkTx, &tSz);
-    if (!desc || !tx || dSz < 16 || tSz < 64) return;
+    if (!desc || !tx || dSz < 16 || tSz < 64) {
+        IOLog("PongSlpi: glinkStart missing items desc=%p(%u) tx=%p(%u)\n", desc, dSz, tx, tSz);
+        return;
+    }
     volatile uint32_t *d = reinterpret_cast<volatile uint32_t *>(desc);
     const QcomGlinkFifo txF = {&d[1], &d[0], tx, tSz}, rxF = {&d[3], &d[2], nullptr, 0};
     qcom_glink_init(&gGlink, txF, rxF, kickGlink, nullptr);
-    gIpcrtr = qcom_glink_channel(&gGlink, "IPCRTR", 0x800, 4, gIpcrtrStore, &kIpcrtrClient, nullptr, 0);
+    gIpcrtr = qcom_glink_channel(&gGlink, "IPCRTR", 0x4400, 4, gIpcrtrStore, &kIpcrtrClient, nullptr, 1);
     frpc::bufDesc = nullptr;
     gFrpcCh = qcom_glink_channel(&gGlink, "fastrpcglink-apps-dsp", 0x400, 4, gFrpcStore, &frpc::kClient, nullptr, 0);
     gGlinkOn = true;
@@ -865,14 +1066,40 @@ void publishSensors() {
     if (!gNode) return;
     gNode->setProperty("PongSlpiStage", uint64_t(__atomic_load_n(&gStage, __ATOMIC_ACQUIRE)), 32);
     gNode->setProperty("PongSlpiError", uint64_t(uint32_t(__atomic_load_n(&gErr, __ATOMIC_ACQUIRE))), 32);
+    gNode->setProperty("PongSeedFiles", uint64_t(gSeedFiles), 32);
+    gNode->setProperty("PongFsOpens", uint64_t(frpc::fs.opens), 32);
+    gNode->setProperty("PongFsMissing", uint64_t(frpc::fs.missing), 32);
+    gNode->setProperty("PongFsReadBytes", uint64_t(frpc::fs.readBytes), 32);
+    gNode->setProperty("PongFsWrittenBytes", uint64_t(frpc::fs.writtenBytes), 32);
+    if (frpc::fs.lastMissing[0]) gNode->setProperty("PongFsLastMissing", frpc::fs.lastMissing);
+    gNode->setProperty("PongFrpcUp", frpc::up);
+    gNode->setProperty("PongFrpcRootOk", frpc::rootOk);
+    gNode->setProperty("PongFrpcSnsOk", frpc::snsOk);
+    gNode->setProperty("PongFrpcBank", uint64_t(frpc::cbBank), 32);
+    gNode->setProperty("PongQrtrResumes", uint64_t(gQrtrResumes), 32);
+    gNode->setProperty("PongSnsNode", uint64_t(gSnsNode), 32);
+    gNode->setProperty("PongSnsPort", uint64_t(gSnsPort), 32);
+    gNode->setProperty("PongSnsInd", uint64_t(gSnsInd), 32);
+    gNode->setProperty("PongSnsResp", uint64_t(gSnsResp), 32);
+    gNode->setProperty("PongAlsFound", gAlsFound);
     gNode->setProperty("PongAlsMillilux", uint64_t(uint32_t(__atomic_load_n(&gAlsMlux, __ATOMIC_ACQUIRE))), 32);
     gNode->setProperty("PongAlsSamples", uint64_t(__atomic_load_n(&gAlsSamples, __ATOMIC_RELAXED)), 32);
+    gNode->setProperty("PongAlsBackFound", gAlsBackFound);
+    gNode->setProperty("PongAlsBackMillilux", uint64_t(uint32_t(__atomic_load_n(&gAlsBackMlux, __ATOMIC_ACQUIRE))), 32);
+    gNode->setProperty("PongAlsBackSamples", uint64_t(__atomic_load_n(&gAlsBackSamples, __ATOMIC_RELAXED)), 32);
+    gNode->setProperty("PongRgbSamples", uint64_t(__atomic_load_n(&gRgbSamples, __ATOMIC_RELAXED)), 32);
+    gNode->setProperty("PongAccelFound", gAccelFound);
     gNode->setProperty("PongAccelSamples", uint64_t(__atomic_load_n(&gAccelSamples, __ATOMIC_RELAXED)), 32);
+    gNode->setProperty("PongGyroFound", gGyroFound);
     gNode->setProperty("PongGyroSamples", uint64_t(__atomic_load_n(&gGyroSamples, __ATOMIC_RELAXED)), 32);
+    gNode->setProperty("PongMagFound", gMagFound);
     gNode->setProperty("PongMagSamples", uint64_t(__atomic_load_n(&gMagSamples, __ATOMIC_RELAXED)), 32);
+    gNode->setProperty("PongProxFound", gProxFound);
     gNode->setProperty("PongProxNear", uint64_t(uint32_t(__atomic_load_n(&gProxNear, __ATOMIC_ACQUIRE))), 32);
     gNode->setProperty("PongProxSamples", uint64_t(__atomic_load_n(&gProxSamples, __ATOMIC_RELAXED)), 32);
     char buf[64];
+    snprintf(buf, sizeof buf, "%d,%d,%d", gRgb[0], gRgb[1], gRgb[2]);
+    gNode->setProperty("PongRgbMilli", buf);
     snprintf(buf, sizeof buf, "%d,%d,%d", gAccel[0], gAccel[1], gAccel[2]);
     gNode->setProperty("PongAccelMilliMS2", buf);
     snprintf(buf, sizeof buf, "%d,%d,%d", gGyro[0], gGyro[1], gGyro[2]);
@@ -882,22 +1109,33 @@ void publishSensors() {
 }
 
 void slpiWorker(void *, wait_result_t) {
-    // Wait until ADSP is ready so shared AOP QMP / RPMh / SMEM owners are live.
+    thread_set_thread_name(current_thread(), "pong_slpi");
+    IOLog("PongSlpi: worker started, waiting for ADSP\n");
     for (unsigned i = 0; i < 600 && !pong_adsp_running(); ++i) IOSleep(100);
     if (!pong_adsp_running()) { setStage(-1, ETIMEDOUT); return; }
 
-    gNode = new IOService;
+    gNode = OSTypeAlloc(IOService);
     if (gNode && gNode->init()) {
         gNode->setName("PongSensors");
-        gNode->attach(IOService::getPlatform());
-        gNode->registerService();
-    } else if (gNode) { gNode->release(); gNode = nullptr; }
+        if (gNode->attach(IOService::getPlatform())) {
+            gNode->registerService();
+            IOLog("PongSlpi: PongSensors node registered\n");
+        } else {
+            IOLog("PongSlpi: PongSensors attach failed\n");
+            gNode->release();
+            gNode = nullptr;
+        }
+    } else {
+        IOLog("PongSlpi: PongSensors alloc/init failed\n");
+        if (gNode) { gNode->release(); gNode = nullptr; }
+    }
 
     setStage(1);
     if (!loadBootPayloadBlob("pong-slpi", "PSLZ", 16u * 1024u * 1024u, gFwBlob)) {
-        setStage(-2, ENOENT); IOLog("PongSlpi: pong-slpi payload missing\n"); publishSensors(); return;
+        setStage(-2, ENOENT); publishSensors(); return;
     }
-    (void)loadBootPayloadBlob("pong-sensors-seed", "PFSZ", 2u * 1024u * 1024u, gSeedBlob);
+    const bool gotSeed = loadBootPayloadBlob("pong-sensors-seed", "PFSZ", 2u * 1024u * 1024u, gSeedBlob);
+    IOLog("PongSlpi: payloads fw=%u seed=%u(ok=%u)\n", gFwBlob.size, gSeedBlob.size, gotSeed ? 1u : 0u);
 
     QcomMdtImage mdt = {};
     if (qcom_mdt_parse(&mdt, gFwBlob.size, fwRead, nullptr) != QcomMdtOk || qcom_mdt_span(&mdt) > kSlpiSize) {
@@ -931,12 +1169,14 @@ void slpiWorker(void *, wait_result_t) {
     (void)pong_ipcc_send(kIpccSlpi, QCOM_IPCC_SIGNAL_SMP2P);
 
     setStage(2);
-    for (unsigned i = 0; i < 100; ++i) {
-        const int lr = pong_adsp_slpi_load_state(1);
+    int lr = EAGAIN;
+    for (unsigned i = 0; i < 150; ++i) {
+        lr = pong_adsp_slpi_load_state(1);
         if (lr == 0) break;
-        if (lr != EAGAIN) { setStage(-9, lr); gFwBlob.release(); publishSensors(); return; }
+        if (lr != EAGAIN) break;
         IOSleep(20);
     }
+    if (lr != 0) { setStage(-9, lr); gFwBlob.release(); publishSensors(); return; }
 
     Win db = {};
     if (!db.open(kCmdDb, kCmdDbSize)) { setStage(-10, ENOMEM); gFwBlob.release(); publishSensors(); return; }
@@ -956,24 +1196,49 @@ void slpiWorker(void *, wait_result_t) {
 
     setStage(3);
     const uint64_t metaBytes = qcom_mdt_metadata_size(&mdt);
-    auto *meta = IOBufferMemoryDescriptor::inTaskWithOptions(
+    IOBufferMemoryDescriptor *meta = IOBufferMemoryDescriptor::inTaskWithOptions(
         kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryHostPhysicallyContiguous), metaBytes, PAGE_SIZE);
-    if (!meta || meta->prepare() != kIOReturnSuccess) {
-        if (meta) meta->release();
-        setStage(-12, ENOMEM); gFwBlob.release(); publishSensors(); return;
+    uint64_t mPhys = 0;
+    bool mOk = false;
+    bool usedFallback = false;
+    if (meta && meta->prepare() == kIOReturnSuccess) {
+        IOByteCount mSpan = 0;
+        mPhys = meta->getPhysicalSegment(0, &mSpan, kIOMemoryMapperNone);
+        uint8_t *mVa = static_cast<uint8_t *>(meta->getBytesNoCopy());
+        if (mPhys && !(mPhys & 4095) && mSpan >= metaBytes && mPhys + metaBytes < (1ull << 32)) {
+            mOk = qcom_mdt_metadata(&mdt, fwRead, nullptr, mVa, metaBytes) == QcomMdtOk;
+            if (mOk) cleanToPoc(mVa, size_t(metaBytes));
+        }
     }
-    IOByteCount mSpan = 0;
-    const uint64_t mPhys = meta->getPhysicalSegment(0, &mSpan, kIOMemoryMapperNone);
-    uint8_t *mVa = static_cast<uint8_t *>(meta->getBytesNoCopy());
-    const bool mOk = mPhys && !(mPhys & 4095) && mSpan >= metaBytes && mPhys + metaBytes < (1ull << 36) &&
-                     qcom_mdt_metadata(&mdt, fwRead, nullptr, mVa, metaBytes) == QcomMdtOk;
-    if (mOk) cleanToPoc(mVa, size_t(metaBytes));
-    (void)scm(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPas, 0, 0);
-    const bool initOk = mOk && scmOk(scm(QCOM_SCM_PAS_INIT_IMAGE, qcom_scm_args(2, QCOM_SCM_VAL, QCOM_SCM_RW, 0), kPas, mPhys, 0));
-    const bool memOk = initOk && (!mdt.relocatable ||
-        scmOk(scm(QCOM_SCM_PAS_MEM_SETUP, qcom_scm_args(3, 0, 0, 0), kPas, kSlpiBase, qcom_mdt_span(&mdt))));
-    meta->complete();
-    meta->release();
+    if (!mOk && metaBytes <= kMetaFallbackSize) {
+        Win fb = {};
+        uint8_t *staging = static_cast<uint8_t *>(IOMallocData(size_t(metaBytes)));
+        if (staging && fb.open(kMetaFallbackBase, size_t(kMetaFallbackSize), kIOMapInhibitCache) &&
+            qcom_mdt_metadata(&mdt, fwRead, nullptr, staging, metaBytes) == QcomMdtOk) {
+            for (uint64_t i = 0; i < metaBytes; i += 4) {
+                uint32_t w = 0;
+                memcpy(&w, staging + i, metaBytes - i < 4 ? size_t(metaBytes - i) : 4);
+                fb.w(size_t(i), w);
+            }
+            mPhys = kMetaFallbackBase;
+            mOk = true;
+            usedFallback = true;
+        }
+        fb.close();
+        if (staging) IOFreeData(staging, size_t(metaBytes));
+    }
+    const ScmResult preSd = scm(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPas, 0, 0);
+    const ScmResult initR = mOk ? scm(QCOM_SCM_PAS_INIT_IMAGE, qcom_scm_args(2, QCOM_SCM_VAL, QCOM_SCM_RW, 0), kPas, mPhys, 0) : ScmResult{-1, 0};
+    const bool initOk = mOk && scmOk(initR);
+    const ScmResult memR = (initOk && mdt.relocatable) ? scm(QCOM_SCM_PAS_MEM_SETUP, qcom_scm_args(3, 0, 0, 0), kPas, kSlpiBase, qcom_mdt_span(&mdt)) : ScmResult{0, 0};
+    const bool memOk = initOk && (!mdt.relocatable || scmOk(memR));
+    IOLog("PongSlpi: PAS12 meta=%llu phys=%#llx fb=%u pre=%lld/%#llx init=%lld/%#llx mem=%lld/%#llx\n",
+          (unsigned long long)metaBytes, (unsigned long long)mPhys, usedFallback ? 1u : 0u,
+          (long long)preSd.x0, (unsigned long long)preSd.x1,
+          (long long)initR.x0, (unsigned long long)initR.x1,
+          (long long)memR.x0, (unsigned long long)memR.x1);
+    if (meta) { meta->complete(); meta->release(); }
+    if (!mOk) { setStage(-12, ENOMEM); gFwBlob.release(); publishSensors(); return; }
     if (!memOk) { setStage(-13, EIO); gFwBlob.release(); publishSensors(); return; }
 
     Win region = {};
@@ -1002,7 +1267,9 @@ void slpiWorker(void *, wait_result_t) {
     gFwBlob.release();
 
     setStage(4);
-    if (!scmOk(scm(QCOM_SCM_PAS_AUTH_AND_RESET, qcom_scm_args(1, 0, 0, 0), kPas, 0, 0))) {
+    const ScmResult authR = scm(QCOM_SCM_PAS_AUTH_AND_RESET, qcom_scm_args(1, 0, 0, 0), kPas, 0, 0);
+    if (!scmOk(authR)) {
+        IOLog("PongSlpi: auth_and_reset failed x0=%lld x1=%#llx\n", (long long)authR.x0, (unsigned long long)authR.x1);
         setStage(-16, EACCES); publishSensors(); return;
     }
     IOLog("PongSlpi: PAS12 authenticated and started (SLPI @ %#llx)\n", (unsigned long long)kSlpiBase);
@@ -1012,6 +1279,7 @@ void slpiWorker(void *, wait_result_t) {
     for (;;) {
         if (slaveBits(&bits) && bits != lastBits) {
             lastBits = bits;
+            IOLog("PongSlpi: slave bits=%#x\n", bits);
             if (bits & kFatal) { setStage(-17, EIO); publishSensors(); return; }
             if ((bits & kReady) && !ready) {
                 ready = true;
@@ -1028,13 +1296,21 @@ void slpiWorker(void *, wait_result_t) {
             switch (gSnsStage) {
             case 0: snsSuid("registry"); gSnsNextMs = now + 150; gSnsStage = 1; break;
             case 1: snsSuid("ambient_light"); gSnsNextMs = now + 150; gSnsStage = 2; break;
-            case 2: snsSuid("accel"); gSnsNextMs = now + 150; gSnsStage = 3; break;
-            case 3: snsSuid("gyro"); gSnsNextMs = now + 150; gSnsStage = 4; break;
-            case 4: snsSuid("mag"); gSnsNextMs = now + 150; gSnsStage = 5; break;
-            case 5: snsSuid("proximity"); gSnsNextMs = now + 250; gSnsStage = 6; break;
+            case 2: snsSuid("ambient_light_back"); gSnsNextMs = now + 150; gSnsStage = 3; break;
+            case 3: snsSuid("rgb"); gSnsNextMs = now + 150; gSnsStage = 4; break;
+            case 4: snsSuid("accel"); gSnsNextMs = now + 150; gSnsStage = 5; break;
+            case 5: snsSuid("gyro"); gSnsNextMs = now + 150; gSnsStage = 6; break;
+            case 6: snsSuid("mag"); gSnsNextMs = now + 150; gSnsStage = 7; break;
+            case 7: snsSuid("proximity"); gSnsNextMs = now + 250; gSnsStage = 8; break;
             default:
                 if (gAlsFound && !gAlsOn) {
                     if (snsSend(gAlsLo, gAlsHi, 514, nullptr, 0)) gAlsOn = true;
+                }
+                if (gAlsBackFound && !gAlsBackOn) {
+                    if (snsSend(gAlsBackLo, gAlsBackHi, 514, nullptr, 0)) gAlsBackOn = true;
+                }
+                if (gRgbFound && !gRgbOn) {
+                    if (snsSend(gRgbLo, gRgbHi, 514, nullptr, 0)) gRgbOn = true;
                 }
                 if (gAccelFound && !gAccelOn) snsStream(gAccelLo, gAccelHi, 0x41200000u /* 10 Hz */, gAccelOn);
                 if (gGyroFound && !gGyroOn) snsStream(gGyroLo, gGyroHi, 0x41200000u /* 10 Hz */, gGyroOn);
@@ -1068,9 +1344,12 @@ void slpiWorker(void *, wait_result_t) {
 extern "C" void pong_slpi_probe(void) {
     unsigned enabled = 0;
     PE_parse_boot_argn("pong_slpi", &enabled, sizeof enabled);
+    IOLog("PongSlpi: probe enabled=%u\n", enabled);
     if (enabled != 1) return;
     static uint32_t started = 0;
     if (__atomic_exchange_n(&started, 1u, __ATOMIC_ACQ_REL)) return;
     thread_t th = nullptr;
-    if (kernel_thread_start(slpiWorker, nullptr, &th) == KERN_SUCCESS) thread_deallocate(th);
+    const kern_return_t kr = kernel_thread_start(slpiWorker, nullptr, &th);
+    if (kr == KERN_SUCCESS) thread_deallocate(th);
+    else IOLog("PongSlpi: kernel_thread_start failed kr=%d\n", kr);
 }

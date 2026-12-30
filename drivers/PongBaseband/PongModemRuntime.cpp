@@ -11,6 +11,7 @@
 #include <libkern/c++/OSSharedPtr.h>
 #include "PongLowDma.h"
 #include "PongModemPdDomains.h"
+#include "PongGnss.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IODeviceMemory.h>
@@ -55,6 +56,17 @@ QcomSmemPartition part;
 PongModemControl control;
 PongModemDoorbell doorbell;
 QcomMdtImage image;
+PongGnssController pongGnss;
+static int pong_gnss_fix_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+    if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
+    PongGnssFixSnapshot snap;
+    pongGnss.snapshot(&snap);
+    return sysctl_handle_opaque(oidp, &snap, sizeof(snap), req);
+}
+SYSCTL_PROC(_kern, OID_AUTO, pong_gnss_fix, CTLTYPE_STRUCT | CTLFLAG_RD | CTLFLAG_LOCKED,
+            nullptr, 0, pong_gnss_fix_sysctl, "S,PongGnssFixSnapshot",
+            "Root-only RAM snapshot of QMI_LOC GNSS fix");
 volatile uint32_t pending;
 uint8_t *intentStorage,*qrtrStorage,*atStorage,*ssmStorage;
 uint64_t loadedBytes;
@@ -263,6 +275,7 @@ void server(void *,const PongQrtrServer *s,bool added) {
     modemDataServer(s,added);
     wan.server(s,added);
     sysmonModemServer(s,added);
+    pongGnss.server(s,added,nowMs());
     IOLog("PongModem: QRTR service %s id=%u version_instance=%x node=%u port=%u\n",added?"added":"removed",s->service,s->instance,s->node,s->port);
 }
 constexpr uint32_t LocatorPort=0x100;
@@ -285,6 +298,7 @@ bool receive(void *,uint32_t local,uint32_t node,uint32_t port,const void *data,
     if(local==DataPorts[0]||local==DataPorts[1])return modemDataReceive(local,node,port,data,bytes);
     if(local==IpaHostPort||local==IpaClientPort)return wan.receive(local,node,port,static_cast<const uint8_t *>(data),bytes);
     if(local==SysmonPort)return sysmonModemReceive(node,port,data,bytes);
+    if(local==PongGnssPort)return pongGnss.receive(node,port,data,bytes,nowMs());
     if(local!=LocatorPort&&local!=MemsharePort&&local!=RmtfsPort)return false;
     if(locatorCount==8)return false;
     auto &reply=locatorReplies[(locatorHead+locatorCount)%8];
@@ -523,6 +537,7 @@ void modemThread(void *,wait_result_t) {
     }
     IOLog("PongModem: post-early-boot gate cleared (watchdog_complete=%u); starting optional MPSS worker\n",
           pong_watchdog_boot_complete() ? 1u : 0u);
+    pongGnss.init(nowMs());
     if(!start()) {
         if(controlInitialized)pong_modem_control_reset(&control);
         if(pasStarted)(void)scm(QCOM_SCM_PAS_SHUTDOWN,qcom_scm_args(1,0,0,0),4);
@@ -536,6 +551,9 @@ void modemThread(void *,wait_result_t) {
         (void)waitEvents(1);refreshRemote();
         int result=pong_modem_control_poll(&control);locatorPoll();sysmonPoll();modemStatusPoll();
         modemSimPoll();modemPdc.poll();modemDiag.poll();modemFiles.poll();modemDataPoll();ipaDmaPoll();wan.poll();
+        pongGnss.poll(nowMs(),[&](uint32_t lp,uint32_t dn,uint32_t dp,const uint8_t *b,uint32_t len){
+            return pong_modem_qrtr_send(&control.qrtr,lp,dn,dp,b,len);
+        });
         drainUserQueues();
         native_modem_stats[6]=int32_t(control.qrtr.server_count);native_modem_stats[7]=int32_t(control.qrtr.rx);
         native_modem_stats[8]=int32_t(control.qrtr.tx);native_modem_stats[9]=int32_t(control.qrtr.invalid);
