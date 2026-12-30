@@ -116,6 +116,8 @@ public:
                 return false;
             }
             updateLink();
+            interface->setProperty("IOBuiltin", true);
+            interface->setProperty("IOPrimaryInterface", true);
             interface->setProperty("IO80211InterfaceRole", "Infrastructure");
             interface->registerService();
             return true;

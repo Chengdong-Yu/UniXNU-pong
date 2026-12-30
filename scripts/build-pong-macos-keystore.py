@@ -65,13 +65,19 @@ def main():
     subprocess.run(cmd, cwd=cpp_record['directory'], check=True)
     target.check_object(probe_obj.read_bytes(), probe_src.name)
 
+    fp_src = device / 'package/PongFairPlayIdentity.cpp'
+    fp_obj = out / 'PongFairPlayIdentity.o'
+    cmd = helper.compile_command(cpp_record, fp_src, fp_obj, includes, extra)
+    subprocess.run(cmd, cwd=cpp_record['directory'], check=True)
+    target.check_object(fp_obj.read_bytes(), fp_src.name)
+
     diag_src = device / 'package/PongAuthDiag.c'
     diag_obj = out / 'PongAuthDiag.o'
     cmd = helper.compile_command(c_record, diag_src, diag_obj, includes, extra)
     subprocess.run(cmd, cwd=c_record['directory'], check=True)
     target.check_object(diag_obj.read_bytes(), diag_src.name)
 
-    members = [events_late, probe_obj, diag_obj]
+    members = [events_late, probe_obj, fp_obj, diag_obj]
     subtype = struct.unpack_from('<I', cpp_recipe.with_suffix('').read_bytes(), 8)[0]
     if any(struct.unpack_from('<I', m.read_bytes(), 8)[0] != subtype for m in members):
         raise SystemExit('KeyStore archive members disagree with the XNU kernel Mach-O subtype')
@@ -81,7 +87,7 @@ def main():
     pending.unlink(missing_ok=True)
     subprocess.run(['xcrun', 'ar', 'rcs', pending, *members], check=True)
     pending.replace(archive)
-    print(f'{archive}: AppleKeyStoreState + PongKeyStoreProbe + PongAuthDiag built cleanly')
+    print(f'{archive}: AppleKeyStoreState + PongKeyStoreProbe + PongFairPlayIdentity + PongAuthDiag built cleanly')
 
 
 if __name__ == '__main__':
