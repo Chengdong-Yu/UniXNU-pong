@@ -77,7 +77,7 @@ constexpr uint32_t CtlPrepare = 0xd0U, CtlStatus = 0x64U, CtlFlush = 0x18U, CtlS
 constexpr uint32_t CtlBorderEn = 1U << 24;
 constexpr uint32_t CtlFlushLm0 = 1U << 6, CtlFlushCtl = 1U << 17, CtlFlushIntfSummary = 1U << 31;
 constexpr uint32_t InterfaceActive = 0xf4U, InterfaceFlush = 0x110U;
-constexpr uint32_t MixerBase = 0x45000U, MixerSize = 0x04U, MixerBorder0 = 0x08U, MixerBorder1 = 0x10U;
+constexpr uint32_t MixerBase = 0x45000U, MixerOpMode = 0x00U, MixerSize = 0x04U, MixerBorder0 = 0x08U, MixerBorder1 = 0x10U;
 constexpr uint32_t BlendFirst = 0x20U, BlendStep = 0x18U, BlendStages = 11U;
 constexpr uint32_t BlendOpOpaque = 0x00000100U;
 constexpr uint32_t BlendOpPremul = 0x00000600U;
@@ -823,7 +823,7 @@ void snapshotVig0()
     vig0Qos.cdpCntl = read(mdp, base + SsppCdpCntl);
     vig0Qos.clkCtrl = read(mdp, base + SsppClkCtrl);
     initedPipes[0] = true;
-    IOLog("Pong DPU VIG0 QSEED4: ver=%#x op=%#x\n", read(mdp, base + QseedHwVersion), read(mdp, base + QseedOpMode));
+    IOLog("Pong DPU VIG0 QSEED4: ver=%#x op=%#x lm_op=%#x\n", read(mdp, base + QseedHwVersion), read(mdp, base + QseedOpMode), read(mdp, MixerBase + MixerOpMode));
     IOLog("Pong DPU VIG0 snapshot: fmt=%#x unpack=%#x raw_op=%#x pe0=%#x/%#x/%#x pe1=%#x pe3=%#x danger=%#x safe=%#x creq=%#x/%#x fetch=%#x qos=%#x cdp=%#x clk=%#x\n",
           vig0Qos.srcFormat, vig0Qos.unpackPat, rawOp,
           read(mdp, base + SsppSwPixExtC0Lr), read(mdp, base + SsppSwPixExtC0Tb), read(mdp, base + SsppSwPixExtC0Req),
@@ -853,42 +853,86 @@ void initPipeQosIfNeeded(unsigned p)
     write(mdp, base + SsppSwPixExtC3Lr, 0U);
     write(mdp, base + SsppSwPixExtC3Tb, 0U);
     write(mdp, base + SsppSwPixExtC3Req, 0U);
+    write(mdp, base + QseedOpMode, 0U);
+    pipeScaled[p] = false;
     initedPipes[p] = true;
     IOLog("Pong DPU pipe%u init: base=%#x fmt=%#x op=%#x fetch=%#x qos=%#x clk=%#x\n",
           p, base, read(mdp, base + SsppSrcFormat), read(mdp, base + SsppSrcOpMode),
           read(mdp, base + SsppFetchConfig), read(mdp, base + SsppQosCtrl), read(mdp, base + SsppClkCtrl));
 }
 
-native_dpu::Geometry normalizeViewportGeom(uint32_t layerIdx, const native_dpu::Geometry &in)
+bool normalizeViewportGeom(uint32_t layerIdx, const native_dpu::Geometry &in, native_dpu::Geometry &out)
 {
-    if (!gViewport.active || !gViewport.dw || !gViewport.dh) return in;
+    if (!gViewport.active || !gViewport.dw || !gViewport.dh) {
+        out = in;
+        return in.sw > 0U && in.sh > 0U && in.dw > 0U && in.dh > 0U;
+    }
     native_dpu::Geometry g = in;
     if (layerIdx == 0U && g.sx == 0U && g.sy == 0U &&
         g.dx == gViewport.dx && g.dy == gViewport.dy &&
         g.dw == gViewport.dw && g.dh == gViewport.dh) {
         g.dx = 0U; g.dy = 0U;
         g.dw = PongMacDisplayMode::Width; g.dh = PongMacDisplayMode::Height;
-        return g;
+        out = g;
+        return true;
     }
     const int64_t relX = int64_t(g.dx) - int64_t(gViewport.dx);
     const int64_t relY = int64_t(g.dy) - int64_t(gViewport.dy);
-    int64_t ndx = (relX * int64_t(PongMacDisplayMode::Width) + int64_t(gViewport.dw / 2U)) / int64_t(gViewport.dw);
-    int64_t ndy = (relY * int64_t(PongMacDisplayMode::Height) + int64_t(gViewport.dh / 2U)) / int64_t(gViewport.dh);
-    uint64_t ndw = (uint64_t(g.dw) * PongMacDisplayMode::Width + gViewport.dw / 2U) / gViewport.dw;
-    uint64_t ndh = (uint64_t(g.dh) * PongMacDisplayMode::Height + gViewport.dh / 2U) / gViewport.dh;
-    if (ndw + 2U >= g.sw && g.sw + 2U >= ndw) ndw = g.sw;
-    if (ndh + 2U >= g.sh && g.sh + 2U >= ndh) ndh = g.sh;
-    if (ndx < 0) ndx = 0;
-    if (ndy < 0) ndy = 0;
-    if (uint64_t(ndx) >= PongMacDisplayMode::Width) ndx = PongMacDisplayMode::Width - 1U;
-    if (uint64_t(ndy) >= PongMacDisplayMode::Height) ndy = PongMacDisplayMode::Height - 1U;
-    if (ndw < 1U) ndw = 1U;
-    if (ndh < 1U) ndh = 1U;
-    if (uint64_t(ndx) + ndw > PongMacDisplayMode::Width) ndw = PongMacDisplayMode::Width - uint64_t(ndx);
-    if (uint64_t(ndy) + ndh > PongMacDisplayMode::Height) ndh = PongMacDisplayMode::Height - uint64_t(ndy);
-    g.dx = uint32_t(ndx); g.dy = uint32_t(ndy);
+    const int64_t vpW = int64_t(gViewport.dw);
+    const int64_t vpH = int64_t(gViewport.dh);
+    int64_t ndx = (relX >= 0)
+        ? ((relX * int64_t(PongMacDisplayMode::Width) + vpW / 2) / vpW)
+        : -(((-relX) * int64_t(PongMacDisplayMode::Width) + vpW / 2) / vpW);
+    int64_t ndy = (relY >= 0)
+        ? ((relY * int64_t(PongMacDisplayMode::Height) + vpH / 2) / vpH)
+        : -(((-relY) * int64_t(PongMacDisplayMode::Height) + vpH / 2) / vpH);
+    int64_t ndw = int64_t((uint64_t(g.dw) * PongMacDisplayMode::Width + uint64_t(vpW / 2)) / uint64_t(vpW));
+    int64_t ndh = int64_t((uint64_t(g.dh) * PongMacDisplayMode::Height + uint64_t(vpH / 2)) / uint64_t(vpH));
+    if (ndw <= 0 || ndh <= 0) return false;
+    // Snap near-1:1 overlays (e.g. cursor) before clipping so they stay crisp without QSEED4 blur.
+    if (ndw + 2 >= int64_t(g.sw) && int64_t(g.sw) + 2 >= ndw) ndw = int64_t(g.sw);
+    if (ndh + 2 >= int64_t(g.sh) && int64_t(g.sh) + 2 >= ndh) ndh = int64_t(g.sh);
+
+    const int64_t origW = ndw, origH = ndh;
+    const uint64_t origSx = g.sx, origSy = g.sy, origSw = g.sw, origSh = g.sh;
+    int64_t x0 = ndx, y0 = ndy, x1 = ndx + ndw, y1 = ndy + ndh;
+    const int64_t panelW = int64_t(PongMacDisplayMode::Width);
+    const int64_t panelH = int64_t(PongMacDisplayMode::Height);
+    if (x1 <= 0 || y1 <= 0 || x0 >= panelW || y0 >= panelH) return false;
+    const int64_t cx0 = x0 < 0 ? 0 : x0;
+    const int64_t cy0 = y0 < 0 ? 0 : y0;
+    const int64_t cx1 = x1 > panelW ? panelW : x1;
+    const int64_t cy1 = y1 > panelH ? panelH : y1;
+    if (cx1 <= cx0 || cy1 <= cy0) return false;
+    if (cx0 != x0 || cx1 != x1) {
+        const uint64_t trimL = uint64_t(cx0 - x0);
+        const uint64_t newDw = uint64_t(cx1 - cx0);
+        const uint64_t srcOff = (trimL * origSw + uint64_t(origW) / 2ULL) / uint64_t(origW);
+        uint64_t newSw = (newDw * origSw + uint64_t(origW) / 2ULL) / uint64_t(origW);
+        if (srcOff >= origSw || newSw == 0ULL) return false;
+        if (srcOff + newSw > origSw) newSw = origSw - srcOff;
+        g.sx = uint32_t(origSx + srcOff);
+        g.sw = uint32_t(newSw);
+        x0 = cx0;
+        ndw = int64_t(newDw);
+    }
+    if (cy0 != y0 || cy1 != y1) {
+        const uint64_t trimT = uint64_t(cy0 - y0);
+        const uint64_t newDh = uint64_t(cy1 - cy0);
+        const uint64_t srcOff = (trimT * origSh + uint64_t(origH) / 2ULL) / uint64_t(origH);
+        uint64_t newSh = (newDh * origSh + uint64_t(origH) / 2ULL) / uint64_t(origH);
+        if (srcOff >= origSh || newSh == 0ULL) return false;
+        if (srcOff + newSh > origSh) newSh = origSh - srcOff;
+        g.sy = uint32_t(origSy + srcOff);
+        g.sh = uint32_t(newSh);
+        y0 = cy0;
+        ndh = int64_t(newDh);
+    }
+    if (g.sw == 0U || g.sh == 0U || ndw <= 0 || ndh <= 0) return false;
+    g.dx = uint32_t(x0); g.dy = uint32_t(y0);
     g.dw = uint32_t(ndw); g.dh = uint32_t(ndh);
-    return g;
+    out = g;
+    return true;
 }
 
 void programPipeQseed(unsigned k, uint32_t base, uint32_t sw, uint32_t sh, uint32_t dw, uint32_t dh)
@@ -1176,9 +1220,22 @@ bool pongOpsPresentWithBackground(void *, const native_dpu::LayerDesc *layers, u
             }
         }
     }
-    if (fastFlip && !forceFull && !backendBlanked && activeCount > 0) {
-        for (uint32_t k = 0; k < activeCount; ++k) {
-            const auto &L = layers[activeIdx[k]];
+    uint32_t hwCount = 0U;
+    native_dpu::SurfaceKey armedKeys[MaxHwLayers] = {};
+    native_dpu::Geometry normGeoms[MaxHwLayers] = {};
+    uint32_t armedLayerIdx[MaxHwLayers] = {};
+    for (uint32_t k = 0; k < activeCount; ++k) {
+        native_dpu::Geometry g{};
+        if (!normalizeViewportGeom(activeIdx[k], layers[activeIdx[k]].geom, g)) continue;
+        armedLayerIdx[hwCount] = activeIdx[k];
+        armedKeys[hwCount] = newKeys[k];
+        normGeoms[hwCount] = g;
+        ++hwCount;
+    }
+
+    if (fastFlip && !forceFull && !backendBlanked && hwCount > 0U && hwCount == activeCount) {
+        for (uint32_t k = 0; k < hwCount; ++k) {
+            const auto &L = layers[armedLayerIdx[k]];
             const Pipe &P = Pipes[k];
             write(mdp, P.offset + SsppSrc0Addr, L.iova);
             write(mdp, P.offset + SsppSrcYstride0, L.stride & 0xffffU);
@@ -1199,11 +1256,12 @@ bool pongOpsPresentWithBackground(void *, const native_dpu::LayerDesc *layers, u
         write(mdp, MixerBase + MixerSize, (PongMacDisplayMode::Height << 16) | PongMacDisplayMode::Width);
 
         uint32_t ctlLayer0 = CtlBorderEn;
-        for (uint32_t k = 0; k < activeCount; ++k) {
-            const auto &L = layers[activeIdx[k]];
+        uint32_t mixerOpMode = 0U;
+        for (uint32_t k = 0; k < hwCount; ++k) {
+            const auto &L = layers[armedLayerIdx[k]];
             const Pipe &P = Pipes[k];
             initPipeQosIfNeeded(k);
-            const native_dpu::Geometry g = normalizeViewportGeom(activeIdx[k], L.geom);
+            const native_dpu::Geometry &g = normGeoms[k];
             const uint32_t imgW = g.sx + g.sw;
             const uint32_t imgH = g.sy + g.sh;
             write(mdp, P.offset + SsppSrcSize, (g.sh << 16) | g.sw);
@@ -1230,9 +1288,10 @@ bool pongOpsPresentWithBackground(void *, const native_dpu::LayerDesc *layers, u
 
             const uint32_t stage = 2U + k; // STAGE0=2, STAGE1=3, STAGE2=4, STAGE3=5
             ctlLayer0 |= (stage << P.layerShift);
+            mixerOpMode |= (1U << (1U + k)); // DPU_STAGE_0=1..DPU_STAGE_3=4 -> LM_OP_MODE COLOR3_OUT
             const uint32_t blendBase = MixerBase + BlendFirst + k * BlendStep;
             write(mdp, blendBase + 0x04U, BlendConstOpaque);
-            write(mdp, blendBase + 0x00U, (activeIdx[k] == 0U) ? BlendOpOpaque : BlendOpPremul);
+            write(mdp, blendBase + 0x00U, (armedLayerIdx[k] == 0U) ? BlendOpOpaque : BlendOpPremul);
             newPipeMask |= 1U << k;
             flushBits |= P.flush;
             fetchActive |= P.fetchBit;
@@ -1247,11 +1306,13 @@ bool pongOpsPresentWithBackground(void *, const native_dpu::LayerDesc *layers, u
                 flushBits |= Pipes[p].flush;
             }
         }
-        for (unsigned stg = activeCount; stg < BlendStages; ++stg) {
+        for (unsigned stg = hwCount; stg < BlendStages; ++stg) {
             const uint32_t blendBase = MixerBase + BlendFirst + stg * BlendStep;
             write(mdp, blendBase + 0x00U, 0U);
             write(mdp, blendBase + 0x04U, 0U);
         }
+        const uint32_t oldLmOp = read(mdp, MixerBase + MixerOpMode);
+        write(mdp, MixerBase + MixerOpMode, (oldLmOp & (3U << 30)) | mixerOpMode);
         write(mdp, ctl + CtlLayer0, ctlLayer0);
         write(mdp, ctl + CtlLayer0Ext, 0U);
         write(mdp, ctl + CtlLayer0Ext2, 0U);
@@ -1259,25 +1320,35 @@ bool pongOpsPresentWithBackground(void *, const native_dpu::LayerDesc *layers, u
         write(mdp, ctl + CtlLayer0Ext4, 0U);
         write(mdp, ctl + FetchActive, fetchActive);
         activePipeMask = newPipeMask;
-        backendBlanked = (activeCount == 0U);
+        backendBlanked = (hwCount == 0U);
     }
 
-    gBusy.arm(newKeys, activeCount);
+    gBusy.arm(armedKeys, hwCount);
     kickoffCmdLocked(flushBits);
     if (gLoggedPresents < 6) {
-        IOLog("Pong DPU ML present #%u: layers=%u fast=%u pipeMask=%#x bg=%#x\n",
-              gLoggedPresents + 1, activeCount, unsigned(fastFlip), activePipeMask, backgroundArgb);
+        IOLog("Pong DPU ML present #%u: layers=%u hw=%u fast=%u pipeMask=%#x bg=%#x lm_op=%#x\n",
+              gLoggedPresents + 1, activeCount, hwCount, unsigned(fastFlip), activePipeMask, backgroundArgb, read(mdp, MixerBase + MixerOpMode));
     }
-    if (activeCount > 1 && gLoggedMl2Presents < 4) {
-        ++gLoggedMl2Presents;
-        IOLog("Pong DPU ML2 present #%u (total #%u): layers=%u fast=%u pipeMask=%#x bg=%#x\n",
-              gLoggedMl2Presents, gLoggedPresents + 1, activeCount, unsigned(fastFlip), activePipeMask, backgroundArgb);
-        for (uint32_t k = 0; k < activeCount; ++k) {
-            const auto &L = layers[activeIdx[k]];
-            IOLog("  L%u->VIG%u: fmt=%#x str=%u iova=%#x src=(%u,%u %ux%u) dst=(%u,%u %ux%u)\n",
-                  activeIdx[k], k, L.format, L.stride, L.iova,
+    bool interestingMl = (hwCount >= 3U);
+    for (uint32_t k = 1U; k < hwCount && !interestingMl; ++k) {
+        const auto &g = normGeoms[k];
+        if (g.sw > 128U || g.sh > 128U || g.sw != g.dw || g.sh != g.dh) interestingMl = true;
+    }
+    static uint32_t sLoggedInterestingMl;
+    if ((hwCount > 1U && gLoggedMl2Presents < 4) || (interestingMl && sLoggedInterestingMl < 6)) {
+        if (interestingMl) ++sLoggedInterestingMl;
+        else ++gLoggedMl2Presents;
+        IOLog("Pong DPU ML2 present #%u (total #%u): layers=%u hw=%u fast=%u pipeMask=%#x bg=%#x lm_op=%#x\n",
+              interestingMl ? sLoggedInterestingMl : gLoggedMl2Presents, gLoggedPresents + 1,
+              activeCount, hwCount, unsigned(fastFlip), activePipeMask, backgroundArgb, read(mdp, MixerBase + MixerOpMode));
+        for (uint32_t k = 0; k < hwCount; ++k) {
+            const auto &L = layers[armedLayerIdx[k]];
+            const auto &g = normGeoms[k];
+            IOLog("  L%u->VIG%u: fmt=%#x str=%u iova=%#x src=(%u,%u %ux%u) dst=(%u,%u %ux%u) norm=(%u,%u %ux%u -> %u,%u %ux%u)\n",
+                  armedLayerIdx[k], k, L.format, L.stride, L.iova,
                   L.geom.sx, L.geom.sy, L.geom.sw, L.geom.sh,
-                  L.geom.dx, L.geom.dy, L.geom.dw, L.geom.dh);
+                  L.geom.dx, L.geom.dy, L.geom.dw, L.geom.dh,
+                  g.sx, g.sy, g.sw, g.sh, g.dx, g.dy, g.dw, g.dh);
         }
     }
     ++gLoggedPresents;
