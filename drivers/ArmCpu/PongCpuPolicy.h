@@ -90,17 +90,17 @@ static int32_t sampleTsensHottestMc(unsigned *outCtrl = nullptr, unsigned *outSe
     if (outSensor) *outSensor = hotS;
     return hottest;
 }
-// Performance-first thermal guard: full speed below 95 C; smooth trim 95..100 C; firm clamp 100..104 C.
+// High-perf thermal guard: full speed below 97 C; gentle trim 97..102 C; firm clamp 102..106 C to avoid 900E.
 static unsigned thermalCapPct(unsigned di, int32_t mc) {
-    if (mc == INT32_MIN || mc < 95000) return 100u;
+    if (mc == INT32_MIN || mc < 97000) return 100u;
     if (di == 0u) {
-        if (mc >= 104000) return 40u;
-        if (mc >= 100000) return 65u - unsigned((mc - 100000) * 25 / 4000);
-        return 100u - unsigned((mc - 95000) * 35 / 5000);
+        if (mc >= 106000) return 42u;
+        if (mc >= 102000) return 68u - unsigned((mc - 102000) * 26 / 4000);
+        return 100u - unsigned((mc - 97000) * 32 / 5000);
     }
-    if (mc >= 104000) return 45u;
-    if (mc >= 100000) return 70u - unsigned((mc - 100000) * 25 / 4000);
-    return 100u - unsigned((mc - 95000) * 30 / 5000);
+    if (mc >= 106000) return 48u;
+    if (mc >= 102000) return 72u - unsigned((mc - 102000) * 24 / 4000);
+    return 100u - unsigned((mc - 97000) * 28 / 5000);
 }
 struct Domain {
     unsigned first,count,cap_khz;
@@ -258,7 +258,7 @@ static void worker(void *,wait_result_t)
     uint32_t touches=pong_touch_activity_count?pong_touch_activity_count():0;
     uint32_t submits=pong_gpu_submission_count?pong_gpu_submission_count():0,recent=0;
     unsigned logs=0;
-    bool wasSleeping=false,wasActive=true,thermWarn=false,thermLoggedInit=false;
+    bool wasSleeping=false,wasActive=true,thermWarn=false,thermLoggedInit=false,lmhLogged=false;
     int32_t socMc=INT32_MIN;
     uint64_t nextTherm=0,thermStep=0;
     nanoseconds_to_absolutetime(250000000ull,&thermStep);
@@ -289,10 +289,10 @@ static void worker(void *,wait_result_t)
                 const int32_t absMc=socMc<0?-socMc:socMc;
                 IOLog("Pong TSENS: initial hottest=%d.%dC (c=%u s=%u)\n",socMc/1000,(absMc%1000)/100,hotC,hotS);
             }
-            if(socMc>=95000 && !thermWarn) {
+            if(socMc>=97000 && !thermWarn) {
                 thermWarn=true;
                 IOLog("Pong TSENS: thermal throttle ON hottest=%d.%dC (c=%u s=%u)\n",socMc/1000,(socMc%1000)/100,hotC,hotS);
-            } else if(socMc!=INT32_MIN && socMc<88000 && thermWarn) {
+            } else if(socMc!=INT32_MIN && socMc<90000 && thermWarn) {
                 thermWarn=false;
                 IOLog("Pong TSENS: thermal throttle OFF hottest=%d.%dC (c=%u s=%u)\n",socMc/1000,(socMc%1000)/100,hotC,hotS);
             }
@@ -360,9 +360,13 @@ static void worker(void *,wait_result_t)
             }
             unsigned cap=d.cap_khz;
             if(benchMode && di==1 && d1CapKhz && d1CapKhz<cap)cap=d1CapKhz;
-            if(d.regs[0x30c/4]&4) {
-                const unsigned hardware=(d.regs[0x20/4]&255)*19200u;
-                if(hardware && hardware<cap)cap=hardware;
+            // Do NOT copy reg_domain_state (0x20, current running freq) into cap: 0x30c is undocumented
+            // and feeding current freq back as cap ratchets all cores down to minimum clock permanently.
+            // Silicon LMh limits actual frequency in hardware; software throttling uses real TSENS v2 °C.
+            if(!lmhLogged && (d.regs[0x30c/4]&4)) {
+                lmhLogged=true;
+                IOLog("Pong CPU: saw EPSS 0x30c=%#x 0x20=%#x hottest=%d.%dC on d%u (no ratchet)\n",
+                      d.regs[0x30c/4],d.regs[0x20/4],socMc==INT32_MIN?-999:socMc/1000,socMc==INT32_MIN?0:(socMc%1000)/100,di);
             }
             const unsigned tPct=thermalCapPct(di,socMc);
             if(tPct<100u) {
@@ -390,7 +394,7 @@ static void worker(void *,wait_result_t)
         wasActive=inBoost || inFrame || maxLoad>=100;
         if(l3_regs && (l3_regs[0]&1)) {
             const unsigned wantL3=(panelOff)?0u:
-                (socMc>=100000)?l3_mid:
+                (socMc>=102000)?l3_mid:
                 (benchMode?((inBoost || inFrame || maxLoad>=100)?l3_level:(maxLoad>=40?l3_mid:0u)):
                 ((inBoost || inFrame || maxLoad>=180)?l3_level:(maxLoad>=60)?l3_mid:0u));
             setL3(wantL3);

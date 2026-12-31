@@ -62,7 +62,7 @@ static void worker(void *,wait_result_t) {
     }
     uint64_t lastBusy=0;
     if(!busyTicks(lastBusy)){IOLog("Pong GPU DCVS: SKIP counter read failed\n");stop();}
-    unsigned span=1,boostMs=400,floorPct=40,activePct=60,idleMs=1000;
+    unsigned span=1,boostMs=400,floorPct=40,activePct=75,idleMs=1000;
     PE_parse_boot_argn("pong_gpu_dcvs_span",&span,sizeof span);
     PE_parse_boot_argn("pong_gpu_boost_ms",&boostMs,sizeof boostMs);
     PE_parse_boot_argn("pong_gpu_floor_pct",&floorPct,sizeof floorPct);
@@ -133,9 +133,9 @@ static void worker(void *,wait_result_t) {
         }
         const bool panelOff=(&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off,__ATOMIC_ACQUIRE)!=0);
         const int32_t socMc=&pong_soc_hottest_mc_get?pong_soc_hottest_mc_get():INT32_MIN;
-        const unsigned thermCap=(socMc!=INT32_MIN && socMc>=103000)?floor:
-            (socMc!=INT32_MIN && socMc>=99000)?levelFor(uint64_t(levels[top].mhz)*65/100):
-            (socMc!=INT32_MIN && socMc>=95000)?levelFor(uint64_t(levels[top].mhz)*80/100):top;
+        const unsigned thermCap=(socMc!=INT32_MIN && socMc>=105000)?floor:
+            (socMc!=INT32_MIN && socMc>=101000)?levelFor(uint64_t(levels[top].mhz)*65/100):
+            (socMc!=INT32_MIN && socMc>=96000)?levelFor(uint64_t(levels[top].mhz)*82/100):top;
         if(panelOff){touchEnd=0;wakeEnd=0;wanted=floor;}
         else {
             const unsigned effFloor=(activeMask || pending)?(activeFloor<=thermCap?activeFloor:thermCap):floor;
