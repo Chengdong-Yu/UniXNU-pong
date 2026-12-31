@@ -20,7 +20,7 @@
 #include "ShengAlsHidCore.h"
 
 // [0] stage (0=off, 1=started, <0=err), [1] reports_in, [2] events_dispatched, [3] copy_events,
-// [4] report_interval_sets, [5] last_lux, [6] report_interval_us, [7] reserved
+// [4] report_interval_sets, [5] last_lux, [6] report_interval_us, [7] color_events_dispatched
 extern "C" {
 volatile int32_t native_als_hid_stats[8];
 }
@@ -40,9 +40,56 @@ class ShengAlsHidService : public IOHIDEventService {
 
     ShengAlsHidFilter filter{};
     uint32_t pendingMlux = 0u;
+    uint32_t lastMlux = 0u;
     uint32_t lastLux = 0u;
+    int32_t lastRMilli = 0;
+    int32_t lastGMilli = 0;
+    int32_t lastBMilli = 0;
     bool pendingValid = false;
     bool hasSample = false;
+    bool hasRgb = false;
+
+    IOHIDEvent *makeAlsEvent(uint32_t mlux, uint32_t lux, bool rgbValid,
+                             int32_t rMilli, int32_t gMilli, int32_t bMilli,
+                             ShengAlsColorSample *colorOut) {
+        if (colorOut) colorOut->valid = 0u;
+        const uint32_t ch0 = (rgbValid && rMilli > 0) ? uint32_t(rMilli / 1000) : 0u;
+        const uint32_t ch1 = (rgbValid && gMilli > 0) ? uint32_t(gMilli / 1000) : 0u;
+        const uint32_t ch2 = (rgbValid && bMilli > 0) ? uint32_t(bMilli / 1000) : 0u;
+        IOHIDEvent *ev = IOHIDEvent::ambientLightSensorEvent(
+            mach_absolute_time(), lux, ch0, ch1, ch2, 0u, 0u);
+        if (!ev || !rgbValid) return ev;
+
+        ShengAlsColorSample cs{};
+        if (!sheng_als_rgb_to_xyz_cct(mlux, rMilli, gMilli, bMilli, &cs)) return ev;
+
+        // Verified on macOS 27.3 (26C5035r) IOHIDFamily: ambientLightSensorEvent allocates
+        // an 80-byte IOHIDAmbientLightSensorEventData at event->_data (offset +16):
+        //   +0 size (u32>=80), +4 type (12), +37 colorSpace (u8),
+        //   +40 X (f64), +48 Y (f64), +56 Z (f64), +64 CCT (f64), +72 illuminance (f64).
+        // Populate raw IEEE-754 bits with zero kernel FP instructions.
+        uint8_t *data = reinterpret_cast<uint8_t **>(ev)[2];
+        if (data) {
+            uint32_t sz = 0u, ty = 0u;
+            memcpy(&sz, data + 0u, 4u);
+            memcpy(&ty, data + 4u, 4u);
+            if (sz >= 80u && ty == kIOHIDEventTypeAmbientLightSensor) {
+                const uint8_t colorSpace = SHENG_ALS_COLOR_SPACE_XYZ;
+                const uint64_t xBits = sheng_als_f64_bits_from_ratio(cs.x_mlux, 1000ull);
+                const uint64_t yBits = sheng_als_f64_bits_from_ratio(cs.y_mlux, 1000ull);
+                const uint64_t zBits = sheng_als_f64_bits_from_ratio(cs.z_mlux, 1000ull);
+                const uint64_t cctBits = sheng_als_f64_bits_from_ratio(cs.cct_k, 1ull);
+                memcpy(data + 37u, &colorSpace, 1u);
+                memcpy(data + 40u, &xBits, 8u);
+                memcpy(data + 48u, &yBits, 8u);
+                memcpy(data + 56u, &zBits, 8u);
+                memcpy(data + 64u, &cctBits, 8u);
+                memcpy(data + 72u, &yBits, 8u);
+                if (colorOut) *colorOut = cs;
+            }
+        }
+        return ev;
+    }
 
     static uint64_t nowMs() {
         uint64_t ns = 0;
@@ -85,9 +132,16 @@ class ShengAlsHidService : public IOHIDEventService {
         const uint32_t lux = sheng_als_mlux_to_lux(mlux);
         const uint64_t ms = nowMs();
         bool emit = false;
+        bool rgbValid = false;
+        int32_t rMilli = 0, gMilli = 0, bMilli = 0;
         IOLockLock(stateLock);
+        lastMlux = mlux;
         lastLux = lux;
         hasSample = true;
+        rgbValid = hasRgb;
+        rMilli = lastRMilli;
+        gMilli = lastGMilli;
+        bMilli = lastBMilli;
         emit = sheng_als_hid_filter_accept(&filter, lux, ms) != 0;
         IOLockUnlock(stateLock);
 
@@ -95,9 +149,18 @@ class ShengAlsHidService : public IOHIDEventService {
         if (!emit) return;
 
         setProperty("CurrentLux", static_cast<unsigned long long>(lux), 32);
-        IOHIDEvent *event = IOHIDEvent::ambientLightSensorEvent(
-            mach_absolute_time(), lux, 0u, 0u, 0u, 0u, 0u);
+        ShengAlsColorSample cs{};
+        IOHIDEvent *event = makeAlsEvent(mlux, lux, rgbValid, rMilli, gMilli, bMilli, &cs);
         if (event) {
+            if (cs.valid) {
+                setProperty("CurrentCCT", static_cast<unsigned long long>(cs.cct_k), 32);
+                char xyBuf[32];
+                const uint32_t xTenK = (cs.x_q16 * 10000u + 32768u) >> 16;
+                const uint32_t yTenK = (cs.y_q16 * 10000u + 32768u) >> 16;
+                snprintf(xyBuf, sizeof(xyBuf), "0.%04u,0.%04u", xTenK, yTenK);
+                setProperty("CurrentChromaticity", xyBuf);
+                native_als_hid_stats[7] = native_als_hid_stats[7] + 1;
+            }
             dispatchEvent(event, 0u);
             event->release();
             native_als_hid_stats[2] = native_als_hid_stats[2] + 1;
@@ -134,6 +197,8 @@ public:
         setProperty("Orientation", 1ULL, 32);
         setProperty("Placement", 1ULL, 32);
         setProperty("ALSSensorType", 0ULL, 32);
+        setProperty("ColorSupport", true);
+        setProperty("crgb", 1ULL, 32);
         publishContainerID();
 
         native_als_hid_stats[6] = static_cast<int32_t>(filter.report_interval_us);
@@ -209,11 +274,16 @@ public:
         if (type != kIOHIDEventTypeAmbientLightSensor || !stateLock) return nullptr;
         IOLockLock(stateLock);
         const bool ok = hasSample;
+        const uint32_t mlux = lastMlux;
         const uint32_t lux = lastLux;
+        const bool rgbValid = hasRgb;
+        const int32_t rMilli = lastRMilli;
+        const int32_t gMilli = lastGMilli;
+        const int32_t bMilli = lastBMilli;
         IOLockUnlock(stateLock);
         if (!ok) return nullptr;
         native_als_hid_stats[3] = native_als_hid_stats[3] + 1;
-        return IOHIDEvent::ambientLightSensorEvent(mach_absolute_time(), lux, 0u, 0u, 0u, 0u, 0u);
+        return makeAlsEvent(mlux, lux, rgbValid, rMilli, gMilli, bMilli, nullptr);
     }
 
     IOHIDEvent *copyMatchingEvent(OSDictionary *matching) override {
@@ -234,6 +304,16 @@ public:
         native_als_hid_stats[1] = native_als_hid_stats[1] + 1;
         dispatchTimer->setTimeoutUS(1);
     }
+
+    void onRgbSample(int32_t rMilli, int32_t gMilli, int32_t bMilli) {
+        if (!stateLock) return;
+        IOLockLock(stateLock);
+        lastRMilli = rMilli;
+        lastGMilli = gMilli;
+        lastBMilli = bMilli;
+        hasRgb = (rMilli > 0 || gMilli > 0 || bMilli > 0);
+        IOLockUnlock(stateLock);
+    }
 };
 
 OSDefineMetaClassAndStructors(ShengAlsHidService, IOHIDEventService)
@@ -249,4 +329,9 @@ extern "C" int sheng_als_hid_active(void) {
 extern "C" void sheng_als_hid_report_lux(uint32_t mlux) {
     ShengAlsHidService *svc = __atomic_load_n(&gAlsHidService, __ATOMIC_ACQUIRE);
     if (svc) svc->onLuxSample(mlux);
+}
+
+extern "C" void sheng_als_hid_report_rgb(int32_t r_milli, int32_t g_milli, int32_t b_milli) {
+    ShengAlsHidService *svc = __atomic_load_n(&gAlsHidService, __ATOMIC_ACQUIRE);
+    if (svc) svc->onRgbSample(r_milli, g_milli, b_milli);
 }

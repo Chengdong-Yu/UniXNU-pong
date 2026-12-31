@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Weak defaults for optional upstream weak_import hooks from ArmCpu (13a27d4),
-// RamBlock (847e720), and GopFramebuffer (53f49cd) that ld64 rejects as
+// RamBlock (847e720), and GopFramebuffer (9c23b50) that ld64 rejects as
 // unresolved in static arm64e -mkernel links on Pong.
 #include <stdint.h>
 
@@ -30,7 +30,6 @@ void *arm64_platform_idle_resume_hook = nullptr;
 volatile uint32_t native_external_display_active = 0;
 volatile uint32_t sheng_system_sleeping = 0;
 
-bool sheng_sched_has_active_gpu_render(void) { return false; }
 
 bool native_dpu_ubwc_ready(void) { return false; }
 void native_dpu_set_scanout_slot(unsigned, uint64_t) {}
@@ -48,6 +47,8 @@ uint64_t native_legacy_surface_plane_element(void *, uint32_t) { return 0; }
 uint64_t native_legacy_surface_plane_size(void *, uint32_t) { return 0; }
 void *native_legacy_surface_copy_value(void *, const char *, uint32_t *) { return nullptr; }
 
+bool sheng_display_standby_mmio_ready(void) { return true; }
+bool native_gop_gpu_withdraw(void *, void *) { return false; }
 void sheng_display_standby_wait_awake(void) {}
 int sheng_dpu_vblank_register(void (*)(void *), void *) { return -1; }
 void sheng_dpu_vblank_arm(bool) {}
@@ -61,6 +62,7 @@ char PE_builtin_boot_args[] =
     "validation_disables=0x11040 sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 "
     "timebase-user=1 boot-payload-release=1 pong_cpu_policy=2 pong_mem_max=1 pong_gpu_lock_max=1 pong_prime_core=1 armcpu-idle-latency-us=20 pong_cpu_boost=1 cpufreq-boost=1 gpu-bo-contig=16 gpu-preempt-aging-us=250000 gpu-preempt-min-slice-us=4000 gop-timed-present=1 disable-watchdogd=1 gpu-pool=0 acm_fastsim=1 vm_compression_limit=163840 disable_exc_resource=1 "
     "exec-env=iconservicesagent:CI_ENABLE_MPS=0 "
-    "vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget "
+    "offline-key-events=1 aks=1 aks-sls=3 aks-data-identity=1 aks-keybag=1 "
+    "vmm-hide=*,!WindowServer,!watchdogd,!amfid "
     "deny-exec=/usr/libexec/mobileactivationd,/usr/libexec/cryptexd,/usr/libexec/wifip2pd,/usr/libexec/PerfPowerServices,/usr/libexec/coreduetd,/usr/libexec/ReportMemoryException";
 }

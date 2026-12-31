@@ -29,6 +29,7 @@ void pong11_lx_irq_raise_all(void);
 void pong_wifi_net_start(const uint8_t mac[6]);
 bool pong_wifi_net_prepare(void);
 void pong_wifi_net_failed(void);
+void pong_wifi_net_flush_rx(void);
 int nw_wifi_firmware_error(void);
 #if PONG_WIFI_MACOS
 bool pong_macos_network_start(void);
@@ -47,11 +48,13 @@ namespace {
 #include "../NativeUfs/SmmuTakeover.h"
 constexpr uint64_t Iova=0xa0000000;
 constexpr unsigned MsiAddressLo=0x820, MsiAddressHi=0x824, MsiEnable=0x828, MsiMask=0x82c, MsiStatus=0x830;
-constexpr unsigned PcieGlobalIntid=32+140, ParfMsi0=1u<<23;
+/* SM8450/SM8475 PCIe0: int_global_int=SPI140, msi0..7=SPI141..148, int_a..d=SPI149..152. */
+constexpr unsigned PcieMsiIntid=32+141, ParfMsi0=1u<<23;
 constexpr size_t ArenaBytes=64*1024*1024, TableBytes=512*1024;
 struct Window {
  IOMemoryMap *map=nullptr; volatile uint8_t *v=nullptr; size_t n=0;
  bool open(uint64_t pa,size_t bytes) {
+  if(v)return true;
   auto m=IODeviceMemory::withRange(pa,bytes); if(!m)return false;
   map=m->map(kIOMapAnywhere|kIOMapInhibitCache);m->release();
   n=bytes;v=map?reinterpret_cast<volatile uint8_t *>(map->getVirtualAddress()):nullptr;return v;
@@ -64,7 +67,7 @@ Window pmicCore,pmicConfig,pmicObserver;
 unsigned pmicChannels;
 IOBufferMemoryDescriptor *arena,*tables,*msiPage;
 uint8_t *arenaVa; uint64_t tablePa,msiPa; uint64_t cbOffset;
-unsigned pcieCap,msiCap; volatile uint32_t stopped,wake; bool dmaOwned,hostMmioReady;
+unsigned pcieCap,msiCap; volatile uint32_t stopped,wake; bool dmaOwned,hostMmioReady; uint32_t dmaWb=1;
 uint64_t initDeadline;
 uint64_t now() {uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns/1000000;}
 void log(int level,const char *s) {if(level<7)IOLog("PongWifi[%d]: %s\n",level,s);}
@@ -190,6 +193,7 @@ bool supplies() {
  IOFreeData(copy,0x20000);if(ok)log(6,"SM8475 WLAN rail requests acknowledged");return ok;
 }
 bool coldLink() {
+ hostMmioReady=false;
  if(!gcc.open(0x100000,0xa0000)||!tlmm.open(0xf100000,0xd0000))return false;
  // REC leaves PCIe0 suspended. Only GCC/TLMM are accessible at this point:
  // even an LTSSM read from PARF can cause a NoC fault while GDSC/AHB is off.
@@ -434,21 +438,21 @@ bool isolation() {
   }
   auto &last=ranges[count-1];
   if(count>1&&last.physical+last.bytes==pa)last.bytes+=4096;
-  else ranges[count++]={Iova+4096+off,pa,4096,3,0,2};
+  else ranges[count++]={Iova+4096+off,pa,4096,3,dmaWb?1u:0u,2u};
  }
- // All pages were validated before changing any attribute. No endpoint DMA
- // is enabled yet, the arena has no user mappings, and it stays owned until
- // reset. Clean its cacheable contents before making every CPU view WC.
+ // SM8475 PCIe0 declares dma-coherent in DT; keep cacheable WB+OSH when wifi_dma_wb=1.
  clean(arenaVa,ArenaBytes);
- for(size_t i=1;i<count;i++) {
-  const uint64_t first=ranges[i].physical&~uint64_t(PAGE_MASK), end=ranges[i].physical+ranges[i].bytes;
-  for(uint64_t pa=first;pa<end;pa+=PAGE_SIZE)pmap_set_cache_attributes(ppnum_t(pa>>PAGE_SHIFT),VM_WIMG_WCOMB);
- }
- for(size_t i=1;i<count;i++) {
-  const uint64_t first=ranges[i].physical&~uint64_t(PAGE_MASK), end=ranges[i].physical+ranges[i].bytes;
-  for(uint64_t pa=first;pa<end;pa+=PAGE_SIZE)
-   if((pmap_cache_attributes(ppnum_t(pa>>PAGE_SHIFT))&VM_WIMG_MASK)!=VM_WIMG_WCOMB) {
-   IODeleteData(ranges,ArmSmmu4KRange,capacity);return fail("WiFi owned DMA cache policy not established");
+ if(!dmaWb) {
+  for(size_t i=1;i<count;i++) {
+   const uint64_t first=ranges[i].physical&~uint64_t(PAGE_MASK), end=ranges[i].physical+ranges[i].bytes;
+   for(uint64_t pa=first;pa<end;pa+=PAGE_SIZE)pmap_set_cache_attributes(ppnum_t(pa>>PAGE_SHIFT),VM_WIMG_WCOMB);
+  }
+  for(size_t i=1;i<count;i++) {
+   const uint64_t first=ranges[i].physical&~uint64_t(PAGE_MASK), end=ranges[i].physical+ranges[i].bytes;
+   for(uint64_t pa=first;pa<end;pa+=PAGE_SIZE)
+    if((pmap_cache_attributes(ppnum_t(pa>>PAGE_SHIFT))&VM_WIMG_MASK)!=VM_WIMG_WCOMB) {
+    IODeleteData(ranges,ArmSmmu4KRange,capacity);return fail("WiFi owned DMA cache policy not established");
+   }
   }
  }
  __asm__ volatile("dsb sy":::"memory");
@@ -456,7 +460,7 @@ bool isolation() {
  const auto built=ArmSmmu4KBuild(&bc,ranges,count,tv,TableBytes/4096,&br);
  IODeleteData(ranges,ArmSmmu4KRange,capacity);
  if(built!=ArmSmmu4KSuccess)return fail("WiFi native4K page tables failed");
- IOLog("PongWifi: %luMiB wired DMA mapped from %lu spans, %lu native4K table pages\n",(unsigned long)(ArenaBytes>>20),(unsigned long)(count-1),(unsigned long)br.table_pages);
+ IOLog("PongWifi: %luMiB wired DMA mapped from %lu spans, %lu native4K table pages (wb=%u)\n",(unsigned long)(ArenaBytes>>20),(unsigned long)(count-1),(unsigned long)br.table_pages,dmaWb);
 
  ArmSmmu4KContextConfig cc={};cc.lower=&bc;cc.lower_tables=&br;cc.id0=smmu.r(0x20);cc.id2=smmu.r(0x28);cc.asid=0x1c01;cc.coherent_walk=1;cc.polled_faults=1;
  // APPSSMMU on this board retains TBI0/TBI1 (TCR2=0x38071). All
@@ -488,7 +492,7 @@ bool isolation() {
  dmaOwned=true;log(6,"exclusive SID1c01 native4K DMA and retained MSI landing page established");return true;
 }
 struct Block {uint32_t at,bytes;bool used;};Block blocks[16384];unsigned blockCount;
-void *dmaAlloc(size_t n,uint64_t *bus) {
+void *blocksAlloc(size_t n,uint64_t *bus) {
  if(!bus||!n||n>ArenaBytes)return nullptr;n=(n+63)&~size_t(63);if(n>=4096)n=(n+4095)&~size_t(4095);
  uint32_t align=64;if(n>=4096){align=4096;while(align<n)align<<=1;}
  for(unsigned i=0;i<blockCount;i++){auto b=blocks[i];if(b.used)continue;uint64_t addr=Iova+4096+b.at;uint32_t pad=uint32_t((-addr)&(align-1));if(n>b.bytes||pad>b.bytes-n)continue;
@@ -498,7 +502,49 @@ void *dmaAlloc(size_t n,uint64_t *bus) {
   *bus=Iova+4096+b.at+pad;void *p=arenaVa+b.at+pad;bzero(p,n);return p;
  }return nullptr;
 }
-void dmaFree(size_t,void *p,uint64_t) {uintptr_t off=reinterpret_cast<uintptr_t>(p)-reinterpret_cast<uintptr_t>(arenaVa);for(unsigned i=0;i<blockCount;i++)if(blocks[i].at==off&&blocks[i].used){blocks[i].used=false;if(i+1<blockCount&&!blocks[i+1].used){blocks[i].bytes+=blocks[i+1].bytes;memmove(blocks+i+1,blocks+i+2,(blockCount-i-2)*sizeof(Block));--blockCount;}if(i&&!blocks[i-1].used){blocks[i-1].bytes+=blocks[i].bytes;memmove(blocks+i,blocks+i+1,(blockCount-i-1)*sizeof(Block));--blockCount;}return;}}
+// O(1) recycled slab cache for frequent sk_buff DMA allocations (avoids blocks[] memmove per packet).
+// Works even when dmaFree() is invoked with size==0 (as nw_net.c kfree_skb does).
+constexpr unsigned SlabChunkBytes=512*1024, MaxSlabChunks=40;
+struct SlabChunk {uint32_t start,end,slot,next;};
+SlabChunk slabs[MaxSlabChunks]; unsigned slabCount;
+uint32_t slabFree2560[8192], slabTop2560;
+uint32_t slabFree4096[4096], slabTop4096;
+bool slabGrow(uint32_t slot,uint32_t *stack,uint32_t &top,uint32_t cap) {
+ if(slabCount>=MaxSlabChunks)return false;
+ uint64_t bus=0; void *p=blocksAlloc(SlabChunkBytes,&bus);
+ if(!p)return false;
+ const uint32_t start=uint32_t(reinterpret_cast<uintptr_t>(p)-reinterpret_cast<uintptr_t>(arenaVa));
+ const uint32_t count=SlabChunkBytes/slot;
+ slabs[slabCount++]={start,start+count*slot,slot,0};
+ for(uint32_t i=count;i>0&&top<cap;--i)stack[top++]=start+(i-1)*slot;
+ return top>0;
+}
+void *dmaAlloc(size_t n,uint64_t *bus) {
+ if(!bus||!n||n>ArenaBytes)return nullptr;
+ if(n>=1536&&n<=2560) {
+  if(!slabTop2560&&!slabGrow(2560,slabFree2560,slabTop2560,8192))return blocksAlloc(n,bus);
+  const uint32_t off=slabFree2560[--slabTop2560];
+  *bus=Iova+4096+off;void *p=arenaVa+off;bzero(p,2560);return p;
+ }
+ if(n>2560&&n<=4096) {
+  if(!slabTop4096&&!slabGrow(4096,slabFree4096,slabTop4096,4096))return blocksAlloc(n,bus);
+  const uint32_t off=slabFree4096[--slabTop4096];
+  *bus=Iova+4096+off;void *p=arenaVa+off;bzero(p,4096);return p;
+ }
+ return blocksAlloc(n,bus);
+}
+void dmaFree(size_t,void *p,uint64_t) {
+ if(!p)return;
+ const uintptr_t off=reinterpret_cast<uintptr_t>(p)-reinterpret_cast<uintptr_t>(arenaVa);
+ for(unsigned i=0;i<slabCount;i++){
+  if(off>=slabs[i].start&&off<slabs[i].end){
+   if(slabs[i].slot==2560&&slabTop2560<8192)slabFree2560[slabTop2560++]=uint32_t(off);
+   else if(slabs[i].slot==4096&&slabTop4096<4096)slabFree4096[slabTop4096++]=uint32_t(off);
+   return;
+  }
+ }
+ for(unsigned i=0;i<blockCount;i++)if(blocks[i].at==off&&blocks[i].used){blocks[i].used=false;if(i+1<blockCount&&!blocks[i+1].used){blocks[i].bytes+=blocks[i+1].bytes;memmove(blocks+i+1,blocks+i+2,(blockCount-i-2)*sizeof(Block));--blockCount;}if(i&&!blocks[i-1].used){blocks[i-1].bytes+=blocks[i].bytes;memmove(blocks+i,blocks+i+1,(blockCount-i-1)*sizeof(Block));--blockCount;}return;}
+}
 uint64_t dmaMap(void *p,size_t n,int) {uintptr_t off=reinterpret_cast<uintptr_t>(p)-reinterpret_cast<uintptr_t>(arenaVa);return off<ArenaBytes&&n<=ArenaBytes-off?Iova+4096+off:0;}
 void dmaSync(uint64_t bus,size_t n,int) {if(bus<Iova+4096||bus-(Iova+4096)>=ArenaBytes||n>ArenaBytes-(bus-(Iova+4096)))return;__asm__ volatile("dsb sy":::"memory");}
 
@@ -550,7 +596,7 @@ int cfgRead(int o,int n,uint32_t *v) {unsigned off=unsigned(o);if(off&0x80000000
 int cfgWrite(int o,int n,uint32_t v) {unsigned off=unsigned(o);if(off&0x80000000)off=(off&0x7fffffff)+pcieCap;if((n!=1&&n!=2&&n!=4)||off>4096-unsigned(n)||(off&(unsigned(n)-1)))return -1;if(off<0x40&&!(off==4&&n==2&&dmaOwned&&(v&~7u)==0))return -1;if(n==1)cfg.v[off]=uint8_t(v);else if(n==2)*reinterpret_cast<volatile uint16_t *>(cfg.v+off)=uint16_t(v);else cfg.w(off,v);__asm__ volatile("dsb sy":::"memory");return 0;}
 int msiTarget(uint32_t *lo,uint32_t *hi,uint32_t *data) {if(!dmaOwned)return -1;*lo=uint32_t(Iova+0x40);*hi=0;*data=0;return 0;}
 void *mapPhys(uint64_t pa,size_t n) {if(pa>=0x60200000&&pa<0x60400000&&n<=0x60400000-pa)return const_cast<uint8_t *>(bar.v)+pa-0x60200000;return nullptr;}
-volatile uint32_t msiArrivals, msiEmptyTrips, gWifiTicks, gWifiPhase, gWifiIrqCalls, gWifiWakeCalls;
+volatile uint32_t msiArrivals, msiEmptyTrips, msiStormTripped, gWifiTicks, gWifiPhase, gWifiIrqCalls, gWifiWakeCalls;
 void signalWorker() {__atomic_fetch_add(&gWifiWakeCalls,1,__ATOMIC_RELAXED);__atomic_store_n(&wake,1,__ATOMIC_RELEASE);thread_wakeup(reinterpret_cast<event_t>(const_cast<uint32_t *>(&wake)));}
 void waitWorker(unsigned ms) {
  // UniXNU's MSI/TX wait: arm before rechecking, so an event in the gap
@@ -567,12 +613,13 @@ void irq(void *) {
  __atomic_fetch_add(&gWifiIrqCalls,1,__ATOMIC_RELAXED);
  unsigned pending=dbi.r(MsiStatus);
  if(pending){dbi.w(MsiStatus,pending);__atomic_fetch_add(&msiArrivals,1,__ATOMIC_RELAXED);}
- // Only this port's MSI group is enabled in PARF. Drop the aggregator's
- // level before EOI; no unrelated PCIe status is acknowledged here.
  parf.w(0x228,ParfMsi0);
- static unsigned empty;
+ static unsigned empty, totalEmpty;
  empty=pending?0:empty+1;
+ totalEmpty=pending?0:totalEmpty+1;
  if(empty==64){__atomic_fetch_add(&msiEmptyTrips,1,__ATOMIC_RELAXED);empty=0;}
+ // Storm guard (matches Sheng WifiProbe): disable receiver and fall back to fast polling.
+ if(totalEmpty>100000){dbi.w(MsiEnable,0);parf.w(0x22c,0);__atomic_store_n(&msiStormTripped,1u,__ATOMIC_RELEASE);}
  signalWorker();
 }
 void worker(void *,wait_result_t) {
@@ -592,7 +639,7 @@ void worker(void *,wait_result_t) {
  if(n==180){fail("native root Pong firmware unavailable; WiFi skipped");goto done;}
 #endif
  IOSleep(2000);
- if(!coldLink()||!isolation())goto done;
+ {bool linked=false;for(unsigned attempt=0;attempt<3;++attempt){if(coldLink()){linked=true;break;}IOLog("PongWifi: coldLink attempt %u/3 failed; retrying\n",attempt+1);if(attempt<2)IOSleep(2000);}if(!linked||!isolation())goto done;}
  // nw_abi.h requires events before start/step. Early station completion
  // must not be lost while the board is still waiting for its hardware MAC.
  if(!pong_wifi_net_prepare()){fail("network event setup failed");goto done;}
@@ -600,16 +647,16 @@ void worker(void *,wait_result_t) {
  dbi.w(MsiAddressLo,unsigned(Iova+0x40));dbi.w(MsiAddressHi,unsigned((Iova+0x40)>>32));
  parf.w(0x22c,0);parf.w(0x228,ParfMsi0);
  {uint32_t ctl=0;uint64_t route=0;
-  if(armcpu_spi_attach(PcieGlobalIntid,false,irq,nullptr,&ctl,&route)){fail("PCIe0 SPI140 MSI receiver attach failed");goto done;}}
+  if(armcpu_spi_attach(PcieMsiIntid,false,irq,nullptr,&ctl,&route)){fail("PCIe0 SPI141 MSI receiver attach failed");goto done;}}
  dbi.w(MsiMask,0);dbi.w(MsiEnable,~0u);parf.w(0x22c,ParfMsi0);
- log(6,"DesignWare MSI receiver armed on Pong PCIe0 SPI140");
+ log(6,"DesignWare MSI receiver armed on Pong PCIe0 SPI141");
  blocks[0]={0,uint32_t(ArenaBytes),false};blockCount=1;
  {static const lx_platform platform={now,sleep,poll,log,halt,alloc,freeHeap,dmaAlloc,dmaFree,dmaMap,dmaSync,fwGet};
   static nw_board board;board={const_cast<uint8_t *>(bar.v),0x200000,0x1103,uint16_t(msiCap),800,cfgRead,cfgWrite,msiTarget,mapPhys};
   if(cfgWrite(4,2,6))goto done;
   initDeadline=now()+90000;int r=nw_wifi_start(&platform,&board);if(r){IOLog("PongWifi: ath11k start failed=%d\n",r);goto done;}
  }
- {bool net=false,irqSeen=false;uint32_t seenEmpty=0;for(;;){if(!irqSeen&&__atomic_load_n(&msiArrivals,__ATOMIC_RELAXED)){irqSeen=true;log(6,"QCA6490 MSI delivered by GIC");}uint32_t emp=__atomic_load_n(&msiEmptyTrips,__ATOMIC_RELAXED);if(emp!=seenEmpty){seenEmpty=emp;if(emp<=4)IOLog("PongWifi: empty MSI burst x64 count=%u msi=%u (kept armed)\n",emp,__atomic_load_n(&msiArrivals,__ATOMIC_RELAXED));}__atomic_fetch_add(&gWifiTicks,1,__ATOMIC_RELAXED);__atomic_store_n(&gWifiPhase,1,__ATOMIC_RELAXED);poll();__atomic_store_n(&gWifiPhase,2,__ATOMIC_RELAXED);int busy=nw_wifi_step();__atomic_store_n(&gWifiPhase,3,__ATOMIC_RELAXED);nw_wifi_status st={};nw_wifi_status_get(&st);
+ {bool net=false,irqSeen=false,stormLogged=false;uint32_t seenEmpty=0;uint64_t sliceStarted=now();for(;;){if(!irqSeen&&__atomic_load_n(&msiArrivals,__ATOMIC_RELAXED)){irqSeen=true;log(6,"QCA6490 MSI delivered by GIC");}const bool storm=__atomic_load_n(&msiStormTripped,__ATOMIC_ACQUIRE)!=0;if(storm&&!stormLogged){stormLogged=true;IOLog("PongWifi: MSI storm guard tripped; falling back to 2ms polling\n");}uint32_t emp=__atomic_load_n(&msiEmptyTrips,__ATOMIC_RELAXED);if(emp!=seenEmpty){seenEmpty=emp;if(emp<=4)IOLog("PongWifi: empty MSI burst x64 count=%u msi=%u (kept armed)\n",emp,__atomic_load_n(&msiArrivals,__ATOMIC_RELAXED));}__atomic_fetch_add(&gWifiTicks,1,__ATOMIC_RELAXED);__atomic_store_n(&gWifiPhase,1,__ATOMIC_RELAXED);poll();__atomic_store_n(&gWifiPhase,2,__ATOMIC_RELAXED);int busy=nw_wifi_step();pong_wifi_net_flush_rx();__atomic_store_n(&gWifiPhase,3,__ATOMIC_RELAXED);nw_wifi_status st={};nw_wifi_status_get(&st);
    if(!net&&st.channels&&st.state!=NW_STA_OFF&&nw_wifi_stats.stage>=4&&!nw_wifi_stats.last_err){bool valid=false;for(unsigned i=0;i<6;i++)valid|=st.mac[i]!=0;if(valid&&!(st.mac[0]&1)){initDeadline=0;net=true;
      auto chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);if(chosen){chosen->setProperty("mac-address-wifi0",st.mac,6);chosen->release();}
 #if !PONG_WIFI_MACOS
@@ -618,7 +665,10 @@ void worker(void *,wait_result_t) {
 #endif
      pong_wifi_net_start(st.mac);log(6,"QCA6490 station ready; starting actual scan");nw_wifi_scan(nullptr,0);
    }}
-   __atomic_store_n(&gWifiPhase,4,__ATOMIC_RELAXED);waitWorker(busy?1:10);__atomic_store_n(&gWifiPhase,5,__ATOMIC_RELAXED);
+   __atomic_store_n(&gWifiPhase,4,__ATOMIC_RELAXED);
+   if(!busy){waitWorker(storm?2:(irqSeen?50:1));sliceStarted=now();}
+   else if(now()-sliceStarted>=4){thread_yield_to_preemption();sliceStarted=now();}
+   __atomic_store_n(&gWifiPhase,5,__ATOMIC_RELAXED);
  }}
  done: stopped=1;
  pong_wifi_net_failed();
@@ -638,10 +688,21 @@ extern "C" void pong_wifi_get_diag(uint32_t *ticks,uint32_t *phase,uint32_t *irq
  if(wk)*wk=__atomic_load_n(&gWifiWakeCalls,__ATOMIC_RELAXED);
  if(msi)*msi=__atomic_load_n(&msiArrivals,__ATOMIC_RELAXED);
 }
+extern "C" void pong_wifi_get_msi_diag(uint32_t *parf_st,uint32_t *parf_mk,uint32_t *dbi_st,uint32_t *dbi_en,uint32_t *msi_lo,uint32_t *msi_ram,uint32_t *wb) {
+ if(parf_st)*parf_st=parf.v?parf.r(0x224):0;
+ if(parf_mk)*parf_mk=parf.v?parf.r(0x22c):0;
+ if(dbi_st)*dbi_st=dbi.v?dbi.r(MsiStatus):0;
+ if(dbi_en)*dbi_en=dbi.v?dbi.r(MsiEnable):0;
+ if(msi_lo)*msi_lo=dbi.v?dbi.r(MsiAddressLo):0;
+ if(msi_ram)*msi_ram=msiPage?(*reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(msiPage->getBytesNoCopy())+0x40)):0;
+ if(wb)*wb=dmaWb;
+}
 extern "C" void native_wifi_logf(int level,const char *fmt,...) {char line[256];va_list a;va_start(a,fmt);vsnprintf(line,sizeof line,fmt,a);va_end(a);log(level,line);}
 extern "C" void pong_wifi_start_optional(void) {
  pong_rpmh_init();
  uint32_t enabled=0;if(!PE_parse_boot_argn("pong_wifi",&enabled,sizeof enabled)||enabled!=1)return;
+ PE_parse_boot_argn("wifi_dma_wb",&dmaWb,sizeof dmaWb);
+ dmaWb=dmaWb?1u:0u;
  static uint32_t started;if(__atomic_exchange_n(&started,1,__ATOMIC_ACQ_REL))return;
  // These network classes are linked into the native kernel, not loaded as a
  // separate kext. Register their metaclasses before publishing any service.

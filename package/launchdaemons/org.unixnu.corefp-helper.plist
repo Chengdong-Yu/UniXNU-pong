@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>Label</key>
+	<string>org.unixnu.corefp-helper</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/private/var/ngpu/bin/unixnu-corefp-helper</string>
+		<string>--socket</string>
+		<string>/private/var/run/unixnu-corefp-helper.sock</string>
+		<string>--adi-root</string>
+		<string>/private/var/db/unixnu-corefp</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>StandardErrorPath</key>
+	<string>/private/var/log/unixnu-corefp-helper.log</string>
+</dict>
+</plist>

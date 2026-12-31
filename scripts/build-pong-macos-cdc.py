@@ -83,7 +83,7 @@ pending.unlink(missing_ok=True)
 subprocess.run(['xcrun', 'ar', 'rcs', pending, *members], check=True)
 pending.replace(archive)
 for fw_name in ('PongSlpiFirmware.z', 'PongSensorsSeed.z'):
-    fw_src = Path('/home/desktop/pong-linux-build/slpi-fw-pong') / fw_name
+    fw_src = Path(os.environ.get('PONG_SLPI_DIR', '/home/desktop/pong-linux-build/slpi-fw-pong')) / fw_name
     if fw_src.is_file():
         (out / fw_name).write_bytes(fw_src.read_bytes())
 print(f'Built {archive} from {len(members)} arm64e objects')

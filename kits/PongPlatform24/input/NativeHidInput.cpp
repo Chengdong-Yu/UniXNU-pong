@@ -154,9 +154,17 @@ class NativeHidInput : public IOHIDDevice {
             IOLockUnlock(self->queueGate);if(!available)return;
             const auto result=report(self,&frame,nullptr,nullptr,nullptr);
             if(result!=kIOReturnSuccess) {
-                if(!self->reportErrors++)IOLog("Pong kernel HID: native report temporarily refused=%x; retain real queued transition\n",result);
-                self->retrySource->setTimeoutMS(2);return;
+                const unsigned errs=++self->reportErrors;
+                if(errs==1 || errs==16 || !(errs&255u))
+                    IOLog("Pong kernel HID: native report refused=%x count=%u errs=%u\n",result,self->count,errs);
+                IOLockLock(self->queueGate);
+                const bool dropStale=(self->count>=PendingFrames/2 && (errs%8u)==0u);
+                if(dropStale){self->head=(self->head+1)%PendingFrames;--self->count;}
+                IOLockUnlock(self->queueGate);
+                if(!dropStale){self->retrySource->setTimeoutMS(2);return;}
+                continue;
             }
+            self->reportErrors=0;
             IOLockLock(self->queueGate);
             self->head=(self->head+1)%PendingFrames;--self->count;
             IOLockUnlock(self->queueGate);

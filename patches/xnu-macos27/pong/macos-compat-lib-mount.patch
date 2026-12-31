@@ -1,0 +1,20 @@
+Mount /private/var/ngpu/lib read-only as a union over /usr/lib so owner-compat-inject
+finds libunixnu_ids_compat.dylib, libunixnu_airdrop_compat.dylib and libunixnu_music_bridge.dylib.
+
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -9734,6 +9734,14 @@
+ 	printf("owner Data: GPU addon %d files, %d written, %d same, %d failed (%d); GPUBundles stage %d, status %d, protected %d (%d)\n",
+ 	    native_gpu_addon_files, native_gpu_addon_written, native_gpu_addon_same, native_gpu_addon_failed, native_gpu_addon_error,
+ 	    native_gpu_addon_stage, native_gpu_addon_status, native_gpu_bundle_protected, native_gpu_bundle_protect_error);
++	{
++		static const char compat_lib_source[] = "/private/var/ngpu/lib", compat_lib_point[] = "/usr/lib";
++		static volatile int compat_lib_stage, compat_lib_status;
++		native_gpu_addon_mount(p, scratch, 0x600, compat_lib_source, sizeof(compat_lib_source),
++		    compat_lib_point, sizeof(compat_lib_point), "/usr/lib/dyld", "/usr/lib/libunixnu_ids_compat.dylib",
++		    &compat_lib_stage, &compat_lib_status);
++		printf("[compat-runtime] lib=%d/%d\n", compat_lib_stage, compat_lib_status);
++	}
+ 	uint32_t bluetooth_enabled = 0;
+ 	if (PE_parse_boot_argn("pong_bluetooth", &bluetooth_enabled, sizeof(bluetooth_enabled)) && bluetooth_enabled == 1) {
+ 		static const char bt_lib_source[] = "/private/var/ngpu/bluetooth-lib", bt_lib_point[] = "/usr/lib";

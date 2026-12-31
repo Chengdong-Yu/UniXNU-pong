@@ -9,20 +9,71 @@ def adapt(source):
         source = source.replace(old, new)
 
     replace('#define MAX_BSS 48', '#define MAX_BSS 256')
+    replace('sta->max_rx_aggregation_subframes = 8;', 'sta->max_rx_aggregation_subframes = 64;')
     replace('#define IE_MAX 384', '#define IE_MAX 2048')
     replace('if (len < 14 || len > 2000) return -1; if (g_txq_n >= 128) return -2;\n'
             '  struct txq_item *it = lx_plat->alloc(sizeof *it + len); if (!it) return -3; it->len = len; it->next = 0; memcpy(it->data, eth, len);\n'
             '  lock(); if (g_txq_tail) g_txq_tail->next = it; else g_txq_head = it; g_txq_tail = it; g_txq_n++; unlock(); return 0; }',
             'if (len < 14 || len > 2000) return -1;\n'
-            '  if (__atomic_load_n(&g_txq_n, __ATOMIC_RELAXED) >= 1024) return -2;\n'
+            '  if (__atomic_load_n(&g_txq_n, __ATOMIC_RELAXED) >= 2048) return -2;\n'
             '  struct txq_item *it = lx_plat->alloc(sizeof *it + len); if (!it) return -3; it->len = len; it->next = 0; memcpy(it->data, eth, len);\n'
             '  lock();\n'
-            '  if (g_txq_n >= 1024) { unlock(); lx_free(it); return -2; }\n'
-            '  if (g_txq_tail) g_txq_tail->next = it; else g_txq_head = it; g_txq_tail = it; g_txq_n++; unlock(); return 0; }')
+            '  if (g_txq_n >= 2048) { unlock(); lx_free(it); return -2; }\n'
+            '  const unsigned was = g_txq_n;\n'
+            '  if (g_txq_tail) g_txq_tail->next = it; else g_txq_head = it; g_txq_tail = it; g_txq_n++; unlock();\n'
+            '  return was == 0 ? 1 : 0; }\n'
+            'int nw_wifi_tx_edge(const uint8_t *eth, size_t len, int *wake_needed) {\n'
+            '  int r = nw_wifi_tx(eth, len);\n'
+            '  if (r < 0) return r;\n'
+            '  if (wake_needed) *wake_needed = r;\n'
+            '  return 0; }')
     replace('if (C.state == NW_STA_UP || C.state >= NW_STA_AUTH) send_queued();',
             'send_queued();')
+    replace('if (skb->len >= 14 && !(skb->data[12] == 0x88 && skb->data[13] == 0x8e) && C.state >= NW_STA_KEYS && g_ev.rx) g_ev.rx(skb->data, skb->len);',
+            'pong_note_rx_rate(rs);\n'
+            '      if (skb->len >= 14 && !(skb->data[12] == 0x88 && skb->data[13] == 0x8e) && C.state >= NW_STA_KEYS && g_ev.rx) {\n'
+            '        nw_wifi_rx_last_csum = (skb->ip_summed == CHECKSUM_UNNECESSARY) ? 1u : 0u;\n'
+            '        g_ev.rx(skb->data, skb->len);\n'
+            '        nw_wifi_rx_last_csum = 0u; }')
     replace('static struct bss g_bss[MAX_BSS]; static int g_nbss;',
             'static struct bss g_bss[MAX_BSS]; static int g_nbss;\n'
+            'unsigned nw_wifi_rx_last_csum;\n'
+            'static volatile unsigned g_rx_rate_mbps, g_rx_mcs;\n'
+            'static void pong_note_rx_rate(const struct ieee80211_rx_status *rs) {\n'
+            '  static const unsigned vht_20[10] = { 65, 130, 195, 260, 390, 520, 585, 650, 780, 867 };\n'
+            '  static const unsigned vht_40[10] = { 135, 270, 405, 540, 810, 1080, 1215, 1350, 1620, 1800 };\n'
+            '  static const unsigned vht_80[10] = { 293, 585, 878, 1170, 1755, 2340, 2633, 2925, 3510, 3900 };\n'
+            '  static const unsigned vht_160[10] = { 585, 1170, 1755, 2340, 3510, 4680, 5265, 5850, 7020, 7800 };\n'
+            '  if (!rs) return;\n'
+            '  unsigned mcs = rs->rate_idx, nss = rs->nss ? rs->nss : 1u, mbps = 0;\n'
+            '  if (rs->encoding == RX_ENC_VHT && mcs < 10u) {\n'
+            '    const unsigned *tbl = rs->bw == RATE_INFO_BW_160 ? vht_160 : rs->bw == RATE_INFO_BW_80 ? vht_80 : rs->bw == RATE_INFO_BW_40 ? vht_40 : vht_20;\n'
+            '    unsigned r10 = tbl[mcs] * nss;\n'
+            '    if (rs->enc_flags & RX_ENC_FLAG_SHORT_GI) r10 = r10 * 10u / 9u;\n'
+            '    mbps = (r10 + 5u) / 10u;\n'
+            '  } else if (rs->encoding == RX_ENC_HT) {\n'
+            '    unsigned hm = mcs & 7u;\n'
+            '    nss = (mcs / 8u) + 1u;\n'
+            '    const unsigned *tbl = rs->bw == RATE_INFO_BW_40 ? vht_40 : vht_20;\n'
+            '    unsigned r10 = tbl[hm] * nss;\n'
+            '    if (rs->enc_flags & RX_ENC_FLAG_SHORT_GI) r10 = r10 * 10u / 9u;\n'
+            '    mbps = (r10 + 5u) / 10u; mcs = hm;\n'
+            '  } else if (rs->encoding == RX_ENC_HE && mcs < 12u) {\n'
+            '    static const unsigned he_80[12] = { 360, 721, 1081, 1441, 2162, 2882, 3243, 3603, 4324, 4804, 5404, 6005 };\n'
+            '    static const unsigned he_40[12] = { 172, 344, 516, 688, 1032, 1376, 1549, 1721, 2065, 2294, 2581, 2868 };\n'
+            '    static const unsigned he_20[12] = { 86, 172, 258, 344, 516, 688, 774, 860, 1032, 1147, 1290, 1434 };\n'
+            '    const unsigned *tbl = rs->bw == RATE_INFO_BW_80 ? he_80 : rs->bw == RATE_INFO_BW_40 ? he_40 : he_20;\n'
+            '    mbps = (tbl[mcs] * nss + 5u) / 10u;\n'
+            '  }\n'
+            '  if (mbps) {\n'
+            '    __atomic_store_n(&g_rx_rate_mbps, mbps, __ATOMIC_RELAXED);\n'
+            '    __atomic_store_n(&g_rx_mcs, mcs, __ATOMIC_RELAXED);\n'
+            '  }\n'
+            '}\n'
+            'void nw_wifi_link_rate_info(unsigned *rate_mbps, unsigned *mcs) {\n'
+            '  if (rate_mbps) *rate_mbps = __atomic_load_n(&g_rx_rate_mbps, __ATOMIC_RELAXED);\n'
+            '  if (mcs) *mcs = __atomic_load_n(&g_rx_mcs, __ATOMIC_RELAXED); }\n'
+
             'static struct bss g_note_bss;\n'
             '_Static_assert(sizeof(((struct nw_bss_info *)0)->ie) == IE_MAX, "nw_abi ie buffer mismatch");')
     replace('  struct bss b; memset(&b, 0, sizeof b); memcpy(b.bssid, m->bssid, 6);',

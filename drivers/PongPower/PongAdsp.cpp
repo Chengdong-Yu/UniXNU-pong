@@ -90,6 +90,8 @@ volatile int32_t gModemAopState;
 uint64_t gModemAopDeadline;
 volatile int32_t gSlpiAopState;
 uint64_t gSlpiAopDeadline;
+volatile int32_t gCdspAopState;
+uint64_t gCdspAopDeadline;
 
 // ---- clients ----
 struct Message {uint32_t length; uint8_t data[SHENG_ADSP_MAX_MESSAGE];};
@@ -449,6 +451,23 @@ void service(uint32_t bits) {
             __atomic_store_n(&gSlpiAopState,-ETIMEDOUT,__ATOMIC_RELEASE);
         }
     }
+    const int32_t creq=__atomic_load_n(&gCdspAopState,__ATOMIC_ACQUIRE);
+    if(request!=1 && request!=2 && sreq!=1 && sreq!=2 && sreq!=4 && sreq!=5 &&
+       native_adsp_stats[0]>=StReady && gQmp.state==QcomQmpOpen && (creq==1 || creq==4)) {
+        const char *cmd=creq==1?"{class: image, res: load_state, name: cdsp, val: on}":"{class: image, res: load_state, name: cdsp, val: off}";
+        int sent=qcom_qmp_send(&gQmp,cmd);
+        if(sent==QcomQmpSending) {
+            clock_interval_to_deadline(1000,kMillisecondScale,&gCdspAopDeadline);
+            __atomic_store_n(&gCdspAopState,creq==1?2:5,__ATOMIC_RELEASE);
+        } else __atomic_store_n(&gCdspAopState,-EIO,__ATOMIC_RELEASE);
+    } else if(creq==2 || creq==5) {
+        int state=qcom_qmp_step(&gQmp);
+        if(state==QcomQmpOpen)__atomic_store_n(&gCdspAopState,creq==2?3:0,__ATOMIC_RELEASE);
+        else if(state<0 || mach_absolute_time()>=gCdspAopDeadline) {
+            qcom_qmp_abandon(&gQmp);
+            __atomic_store_n(&gCdspAopState,-ETIMEDOUT,__ATOMIC_RELEASE);
+        }
+    }
     if (bits & (kEvSmp2p | kEvGlink)) serviceSmp2p();
     if (bits & (kEvGlink | kEvSend)) {applyClients(); serviceGlink();}
 }
@@ -702,6 +721,25 @@ extern "C" int pong_adsp_slpi_load_state(int on) {
     if(state==3) {
         int32_t live=3;
         (void)__atomic_compare_exchange_n(&gSlpiAopState,&live,4,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
+        wake(kEvAop);return EAGAIN;
+    }
+    return state==0?0:state<0?-state:EAGAIN;
+}
+extern "C" int pong_adsp_cdsp_load_state(int on) {
+    if(native_adsp_stats[0]<0)return ENXIO;
+    if(native_adsp_stats[0]<StReady)return EAGAIN;
+    const int32_t state=__atomic_load_n(&gCdspAopState,__ATOMIC_ACQUIRE);
+    if(on) {
+        if(!state) {
+            int32_t empty=0;
+            (void)__atomic_compare_exchange_n(&gCdspAopState,&empty,1,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
+            wake(kEvAop);return EAGAIN;
+        }
+        return state==3?0:state<0?-state:EAGAIN;
+    }
+    if(state==3) {
+        int32_t live=3;
+        (void)__atomic_compare_exchange_n(&gCdspAopState,&live,4,false,__ATOMIC_RELEASE,__ATOMIC_RELAXED);
         wake(kEvAop);return EAGAIN;
     }
     return state==0?0:state<0?-state:EAGAIN;

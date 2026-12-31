@@ -75,7 +75,7 @@ def main():
     upstream = tree/'drivers/GopFramebuffer/NativeLegacyDisplay.cpp'
     source = out/upstream.name
     source.write_bytes(upstream.read_bytes())
-    for name in ('gop-pong-379eaa8.patch',):
+    for name in ('gop-pong-9c23b50.patch',):
         patch = args.device.resolve()/'migration/macos27'/name
         subprocess.run(['git', 'apply', str(patch)], cwd=out, check=True)
     obj = out/'NativeLegacyDisplay.o'

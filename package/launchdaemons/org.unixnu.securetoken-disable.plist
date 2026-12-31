@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.unixnu.securetoken-disable</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>-c</string>
+		<string>DSCL="${UNIXNU_DSCL:-/usr/bin/dscl}"
+SLEEP="${UNIXNU_SLEEP:-/bin/sleep}"
+users=""
+for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+    users=$("$DSCL" . -list /Users UniqueID 2&gt;/dev/null) &amp;&amp; [ -n "$users" ] &amp;&amp; break
+    "$SLEEP" 2
+done
+[ -n "$users" ] || exit 0
+printf '%s\n' "$users" | while read -r user uid; do
+    case "$user" in ""|_*|root|daemon|nobody) continue ;; esac
+    case "$uid" in ""|*[!0-9]*) continue ;; esac
+    [ "$uid" -ge 500 ] 2&gt;/dev/null || continue
+    auth=$("$DSCL" . -read "/Users/$user" AuthenticationAuthority 2&gt;/dev/null) || continue
+    case "$auth" in
+        *";SecureToken;"*|*";OTI;"*) continue ;;
+    esac
+    if printf '%s\n' "$auth" | /usr/bin/grep -qE ';DisabledTags;([^[:space:]]*;)?SecureToken(;|$|[[:space:]])'; then
+        continue
+    fi
+    "$DSCL" . -append "/Users/$user" AuthenticationAuthority ";DisabledTags;SecureToken" &gt;/dev/null 2&gt;&amp;1 || true
+done
+exit 0</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+</dict>
+</plist>

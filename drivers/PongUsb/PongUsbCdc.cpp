@@ -23,6 +23,7 @@ extern "C" IOReturn pong_macos_serial_key(uint8_t usage,uint8_t modifiers);
 extern "C" const uint32_t *pong_macos_dpu_front_buffer(void);
 extern "C" void sheng_adsp_probe(void);
 extern "C" void sheng_audio_probe(void) __attribute__((weak_import));
+extern "C" void pong_slpi_probe(void) __attribute__((weak_import));
 extern "C" void pong_video_probe(void) __attribute__((weak_import));
 extern "C" bool pong_cellular_macos_start(void) __attribute__((weak_import));
 extern "C" void pong_modem_report(void) __attribute__((weak_import));
@@ -389,9 +390,9 @@ static void selectUtmiClock() {
  IOSleep(1);
  qscratch.w(0x08,qscratch.r(0x08)&~disablePipe);
 }
-static void events() {
+static bool events() {
  unsigned count=core.r(DWC3_GEVNTCOUNT(0))&0xfffc;
- if(count>4096){failed=true;IOLog("PongUSB: event ring overrun\n");return;}
+ if(count>4096){failed=true;IOLog("PongUSB: event ring overrun\n");return true;}
  for(unsigned done=0;done<count;done+=4) {
   auto event=dma.r(eventOffset);eventOffset=(eventOffset+4)&4095;
   if(!(event&1))epEvent(event);
@@ -416,6 +417,7 @@ static void events() {
   }
  }
  if(count)core.w(DWC3_GEVNTCOUNT(0),count);
+ return count!=0;
 }
 static void console() {
  if(!configured || !dtr)return;
@@ -966,16 +968,19 @@ static void worker(void *,wait_result_t) {
    if(!dualRole)sheng_adsp_probe();
    sheng_audio_probe();
   }
+  if(pong_slpi_probe)pong_slpi_probe();
   if(pong_video_probe)pong_video_probe();
   if(pong_cellular_macos_start)(void)pong_cellular_macos_start();
   bool hosting=false;
-  bool hostAttempted=false;
+  unsigned hostAttempts=0;
+  unsigned deviceStartFails=0;
+  uint64_t cdcActiveUntil=0;
   bool hostDeferred=false;
   bool returningToDevice=false;
   bool reportHostSession=false;
   auto previousRole=PongUsbRole::Unknown;
   HostStatus hostStatus{};
-  uint64_t nextHostSample=0,nextRepeaterSample=0,nextRoleRetry=0,hostStableSince=0;
+  uint64_t nextHostSample=0,nextRepeaterSample=0,nextRoleRetry=0,nextHostRetry=0,nextDeviceRetry=0,hostStableSince=0;
   PongUsbPowerStatus hostPower{};
   for(;;) {
    const uint64_t now=phyNow();
@@ -985,8 +990,8 @@ static void worker(void *,wait_result_t) {
    const bool newDevice=role==PongUsbRole::Device && previousRole!=role;
    previousRole=role;
    if(role!=PongUsbRole::Host) {
-    hostAttempted=hostDeferred=false;
-    hostStableSince=0;
+    hostAttempts=0;hostDeferred=false;
+    hostStableSince=0;nextHostRetry=0;
    } else if(!hostStableSince || hostPower.source!=power.source || hostPower.operatingMode!=power.operatingMode) {
     hostStableSince=now;
     hostPower=power;
@@ -1006,8 +1011,13 @@ static void worker(void *,wait_result_t) {
      continue;
     }
     hosting=false;
-    if(role==PongUsbRole::Device && !startDevice(false)) {
-     IOLog("Pong USB: restart device after host failed\n");
+    if(role==PongUsbRole::Device) {
+     if(startDevice(false)) {deviceStartFails=0;nextDeviceRetry=0;}
+     else {
+      const uint32_t delay=deviceStartFails<3?(250u<<deviceStartFails):2000u;
+      ++deviceStartFails;nextDeviceRetry=now+delay;
+      IOLog("Pong USB: restart device after host failed (retry=%u in %ums)\n",deviceStartFails,delay);
+     }
     }
    } else if(dualRole && !hosting && role==PongUsbRole::Detached && deviceRunning) {
     sessionDeadline=0;
@@ -1017,11 +1027,15 @@ static void worker(void *,wait_result_t) {
     } else {
      IOLog("Pong USB: device stopped on detach\n");
     }
-   } else if(!hosting && role==PongUsbRole::Device && !deviceRunning) {
-    if(!startDevice(false)) {
-     IOLog("Pong USB: start device on attach failed\n");
+   } else if(!hosting && role==PongUsbRole::Device && !deviceRunning && now>=nextDeviceRetry) {
+    if(startDevice(false)) {deviceStartFails=0;nextDeviceRetry=0;}
+    else {
+     const uint32_t delay=deviceStartFails<3?(250u<<deviceStartFails):2000u;
+     ++deviceStartFails;nextDeviceRetry=now+delay;
+     if(deviceStartFails<=4||!(deviceStartFails&7u))
+      IOLog("Pong USB: start device on attach failed (retry=%u in %ums)\n",deviceStartFails,delay);
     }
-   } else if(!hosting && role==PongUsbRole::Host && !hostAttempted &&
+   } else if(!hosting && role==PongUsbRole::Host && hostAttempts<5 && now>=nextHostRetry &&
              !__atomic_load_n(&rebootPending,__ATOMIC_ACQUIRE)) {
     if(now-hostStableSince<120) {
      IOSleep(10);
@@ -1033,7 +1047,8 @@ static void worker(void *,wait_result_t) {
      IOSleep(20);
      continue;
     }
-    hostAttempted=true;
+    ++hostAttempts;
+    nextHostRetry=now+1000;
     if(!identity.installed && !prepareHostDma()) {
      IOLog("Pong USB host: XNU DMA range preparation failed\n");
     } else if(deviceRunning && !stopDevice()) {
@@ -1059,7 +1074,8 @@ static void worker(void *,wait_result_t) {
      { const unsigned cap=core.r(0)&0xff;
        if(cap>=0x20 && !(cap&3)) (void)wait(cap+4,1u<<11,0,1000); }
      hosting=pong_usb_host_start(power.source);
-     if(!hosting) {
+     if(hosting) {hostAttempts=0;nextHostRetry=0;}
+     else {
       IOLog("Pong USB host: controller start failed, rolling back to device\n");
       returningToDevice=!returnToDevice(hostStatus);
       if(returningToDevice) {
@@ -1104,17 +1120,22 @@ static void worker(void *,wait_result_t) {
     IOSleep(10);
     continue;
    }
-   if(failed) {
+   if(failed && now>=nextDeviceRetry) {
     IOLog("PongUSB: CDC error, restarting device controller\n");
     stopDevice();
-    startDevice(false);
+    if(startDevice(false)) {deviceStartFails=0;nextDeviceRetry=0;}
+    else {
+     const uint32_t delay=deviceStartFails<3?(250u<<deviceStartFails):2000u;
+     ++deviceStartFails;nextDeviceRetry=now+delay;
+     IOLog("PongUSB: CDC restart failed (retry=%u in %ums)\n",deviceStartFails,delay);
+    }
     continue;
    }
    if(newDevice && !configured && !portOverride) {
     sessionDeadline=phyNow()+2000;
     applyPortOverride(true);
    }
-   events();
+   const bool cdcEvBusy=events();
    if(reportHostSession && configured && dtr) {
     IOLog("Pong USB host: last session connected PORTSC=%#x/%#x NXP valid=%u device=%#x link=%#x IRQs=%u\n",
           hostStatus.connectedUsb2,hostStatus.connectedUsb3,unsigned(hostStatus.repeaterObserved),
@@ -1128,7 +1149,8 @@ static void worker(void *,wait_result_t) {
           core.r(DWC3_DSTS),core.r(DWC3_GEVNTCOUNT(0)));
    }
    console();
-   IOSleep(configured?2:10);
+   if(cdcEvBusy || txActive || snapActive || sessionDeadline)cdcActiveUntil=now+200;
+   IOSleep((configured && now<cdcActiveUntil)?2:(configured?16:20));
   }
   if(DWC3_GCTL_PRTCAP(core.r(DWC3_GCTL))==DWC3_GCTL_PRTCAP_DEVICE)stopDevice();
   IOLog("Pong USB: role worker stopped, DMA retained\n");

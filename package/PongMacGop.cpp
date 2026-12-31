@@ -20,11 +20,13 @@ extern "C" IOService *native_legacy_display_allocate(void);
 extern "C" void pong_legacy_initialize(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 extern "C" void pong_backlight_start(IOService *display) __attribute__((weak_import));
 extern "C" void pong_video_boot_sample(void) __attribute__((weak_import));
+extern "C" void native_keystore_probe(void) __attribute__((weak_import));
 extern "C" volatile uint64_t native_legacy_center_half[2];
 extern "C" bool arm_vm_excluded_range(pmap_paddr_t,pmap_paddr_t *,pmap_paddr_t *);
 extern "C" bool arm_vm_outside_range(unsigned,pmap_paddr_t *,pmap_paddr_t *);
 #if defined(PONG_MACOS_BLUETOOTH)
 extern "C" void pong_macos_bluetooth_start(void);
+extern "C" void pong_macos_npu_start(void);
 #endif
 extern unsigned long gPhysBase, gPhysSize;
 
@@ -128,7 +130,9 @@ extern "C" void pong_macos_display_start(void)
 {
 #if defined(PONG_MACOS_BLUETOOTH)
     pong_macos_bluetooth_start();
+    pong_macos_npu_start();
 #endif
+    if (&native_keystore_probe) native_keystore_probe();
     unsigned enabled = 1;
     PE_parse_boot_argn("pong_display", &enabled, sizeof(enabled));
     if (enabled != 1) return;
