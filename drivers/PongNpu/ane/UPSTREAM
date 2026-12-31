@@ -1,0 +1,4 @@
+PianoAne is UniXNU-piano code under BSD-2-Clause-Patent (LICENSE).
+The service layout follows the UniXNU-piano prototype at 0ccaedef3.
+Interoperability constants come from REA B0a (2026-12-16) and the native
+admission measurements (2026-12-22).

@@ -45,6 +45,7 @@ int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst)
 int pong_adsp_cdsp_load_state(int on);
 bool pong_adsp_running(void);
 void pong_macos_fastrpc_start(void);
+void pong_macos_ane_start(void);
 }
 
 SYSCTL_DECL(_machdep);
@@ -1061,4 +1062,5 @@ extern "C" void pong_macos_npu_start(void) {
     thread_t t = nullptr;
     if (kernel_thread_start(cdspWorker, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
     pong_macos_fastrpc_start();
+    pong_macos_ane_start();
 }
