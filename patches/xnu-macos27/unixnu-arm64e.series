@@ -70,4 +70,13 @@ arch:patches/xnu/../../../../../patches/xnu-12377/native-rodata-segment.patch
 arch:patches/xnu/../../../../../patches/xnu-12377/native-modload-lock-order.patch
 arch:patches/xnu/../../../../../patches/xnu-12377/native-union-readdir-eof.patch
 arch:patches/xnu/../../../../../patches/xnu-12377/arm64-ccidx-cache-info.patch
+arch:patches/xnu/../../../../../patches/xnu-12377/arm64-pmap-remove-batch.patch
+arch:patches/xnu/../../../../../patches/xnu-12377/arm64-hotpath-cache-idle.patch
+arch:patches/xnu/../../../../../patches/xnu-12377/arm64-memorystatus-idle-warn.patch
+arch:patches/xnu/../../../../../patches/xnu-12377/arm64-ui-critical-tg-ageout.patch
 arch:patches/xnu/../../../../../patches/xnu-12377/arm64-bcm2837-16k-option.patch
+arch:patches/xnu/../../../../../patches/xnu-12377/native-ktrace-bg-policy.patch
+arch:patches/xnu/../../../../../patches/xnu-12377/arm64-connectivity-tg-isolation.patch
+arch:patches/xnu/../../../../../patches/xnu-12377/arm64-user-ssbs-default.patch
+arch:patches/xnu/../../../../../patches/xnu-12377/arm64-commpage-crypto-from-isar0.patch
+arch:patches/xnu/../../../../../patches/xnu-12377/shutdown-initproc-fault-and-proc-rele-guard.patch

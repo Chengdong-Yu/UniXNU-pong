@@ -30,7 +30,6 @@ void *arm64_platform_idle_resume_hook = nullptr;
 volatile uint32_t native_external_display_active = 0;
 volatile uint32_t sheng_system_sleeping = 0;
 
-bool sheng_sched_has_active_gpu_render(void) { return false; }
 
 bool native_dpu_ubwc_ready(void) { return false; }
 void native_dpu_set_scanout_slot(unsigned, uint64_t) {}

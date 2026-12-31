@@ -540,6 +540,7 @@ IOReturn NativeAdrenoSubmit::useVm(NativeAdrenoVm *vm,const NativeAdrenoRingCloc
     native_adreno_table_switches[1]=native_adreno_table_switches[1]+1;
     table_vm_=vm;return kIOReturnSuccess;
 }
+extern "C" void sheng_sched_note_gpu_client_thread(void) __attribute__((weak_import));
 static volatile uint32_t gPongGpuSubmitCount = 0;
 extern "C" uint32_t pong_gpu_submission_count(void) {
     return __atomic_load_n(&gPongGpuSubmitCount, __ATOMIC_RELAXED);
@@ -1232,6 +1233,7 @@ IOReturn NativeAdrenoSubmit::submit(NativeAdrenoVm *vm,const NativeAdrenoSubmitB
     job->ib_bytes=(uint32_t)(ib_bytes>UINT32_MAX?UINT32_MAX:ib_bytes);
     job->loaded=uint8_t(preemption()?preempt_.loaded():0);job->flight=preemption() && preempt_.inFlight()?1:0;
     __atomic_add_fetch(&gPongGpuSubmitCount,1u,__ATOMIC_RELEASE);
+    if(!is_ws && &sheng_sched_note_gpu_client_thread)sheng_sched_note_gpu_client_thread();
     if(preemption()) {fence_issued_=value;noteFence(value,uint8_t(index));}
     job->submit_us=clock && clock->now_us?clock->now_us(clock->cookie):0;
     if(clock && clock->now_us) {clock_now_=clock->now_us;clock_cookie_=clock->cookie;}
