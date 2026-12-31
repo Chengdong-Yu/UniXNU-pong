@@ -43,6 +43,7 @@ void native_keyevents_open_refused(void) {
 // aks=1: the owned AppleKeyStore answers the state queries (no passcode, nothing locked); counters feed the diagnostic
 // page's extension rows (slots 0-1) and kern.unixnu_aks_diag (AksDiagExport.h).
 extern "C" volatile uint32_t pong_auth_diag_linked;
+extern "C" void unixnu_fairplay_pager_init(void);
 volatile uint32_t native_aks_opens, native_aks_calls;
 volatile uint32_t native_aks_user_calls, native_aks_overflow_calls, native_aks_last_overflow_sel;
 volatile uint32_t native_aks_sel_count[SHENG_AKS_DIAG_SELECTORS];
@@ -401,6 +402,7 @@ __attribute__((noinline)) void native_keystore_checkpoint(void) {
 void native_keystore_probe(void) {
     (void)__atomic_load_n(&pong_auth_diag_linked, __ATOMIC_RELAXED);
     native_keyevents_probe();
+    unixnu_fairplay_pager_init();
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("offline-keystore", &enabled, sizeof(enabled)) || enabled != 1 ||
         native_keystore_stage) return;

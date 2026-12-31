@@ -77,7 +77,13 @@ def main():
     subprocess.run(cmd, cwd=c_record['directory'], check=True)
     target.check_object(diag_obj.read_bytes(), diag_src.name)
 
-    members = [events_late, probe_obj, fp_obj, diag_obj]
+    pager_src = device / 'package/FairPlayPager.c'
+    pager_obj = out / 'FairPlayPager.o'
+    cmd = helper.compile_command(c_record, pager_src, pager_obj, includes, extra + ['-Wno-unused-function'])
+    subprocess.run(cmd, cwd=c_record['directory'], check=True)
+    target.check_object(pager_obj.read_bytes(), pager_src.name)
+
+    members = [events_late, probe_obj, fp_obj, diag_obj, pager_obj]
     subtype = struct.unpack_from('<I', cpp_recipe.with_suffix('').read_bytes(), 8)[0]
     if any(struct.unpack_from('<I', m.read_bytes(), 8)[0] != subtype for m in members):
         raise SystemExit('KeyStore archive members disagree with the XNU kernel Mach-O subtype')
@@ -87,7 +93,7 @@ def main():
     pending.unlink(missing_ok=True)
     subprocess.run(['xcrun', 'ar', 'rcs', pending, *members], check=True)
     pending.replace(archive)
-    print(f'{archive}: AppleKeyStoreState + PongKeyStoreProbe + PongFairPlayIdentity + PongAuthDiag built cleanly')
+    print(f'{archive}: AppleKeyStoreState + PongKeyStoreProbe + PongFairPlayIdentity + PongAuthDiag + FairPlayPager built cleanly')
 
 
 if __name__ == '__main__':

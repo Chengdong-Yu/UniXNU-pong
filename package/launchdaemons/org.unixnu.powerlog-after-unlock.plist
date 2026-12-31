@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>org.unixnu.powerlog-after-unlock</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>-c</string>
+		<string>while :; do
+    /usr/bin/who 2&gt;/dev/null | /usr/bin/grep -q " console" &amp;&amp; break
+    /bin/sleep 2
+done
+for attempt in 1 2 3; do
+    /bin/sleep 3
+    pid=$(/usr/bin/pgrep -x PerfPowerServices)
+    if [ -n "$pid" ] &amp;&amp; /usr/sbin/lsof -p "$pid" 2&gt;/dev/null | /usr/bin/grep -q "CurrentPowerlog.PLSQL"; then
+        exit 0
+    fi
+    [ -n "$pid" ] &amp;&amp; /bin/kill "$pid"
+    /bin/sleep 5
+done
+exit 0</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+</dict>
+</plist>

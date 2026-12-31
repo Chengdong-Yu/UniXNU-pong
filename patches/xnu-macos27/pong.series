@@ -46,3 +46,6 @@ pong/macos-panic-bt.patch
 pong/macos-ws-abort-diag.patch
 pong/macos-bluetooth-runtime.patch
 pong/macos-sm8475-prime-core.patch
+pong/vm-apple-protect-decrypt-err.patch
+pong/csops-entitlements-teamid.patch
+pong/macos-compat-lib-mount.patch
