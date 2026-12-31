@@ -49,3 +49,6 @@ pong/macos-sm8475-prime-core.patch
 pong/vm-apple-protect-decrypt-err.patch
 pong/csops-entitlements-teamid.patch
 pong/macos-compat-lib-mount.patch
+pong/jetsam-thread-wake-guard.patch
+pong/kqueue-wl-discover-only.patch
+pong/rootvnode-union-refcount.patch
