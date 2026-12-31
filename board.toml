@@ -115,6 +115,11 @@ pong-slpi = "{tree}/build/pong-macos-cdc/PongSlpiFirmware.z"
 pong-sensors-seed = "{tree}/build/pong-macos-cdc/PongSensorsSeed.z"
 pong-video = "{tree}/build/pong-macos-video/PongIrisFirmware.z"
 
+[adt.chosen.asmb.u64]
+# Match UniXNU-sheng Metal boots: CSR_ALLOW_UNRESTRICTED_FS so root helpers
+# (piano-aned-helper) can read /Library/Caches/com.apple.{aned,aneuserd}.
+lp-sip0 = 2
+
 [adt.chosen.u32]
 display-scale = 2
 display-rotation = 0
