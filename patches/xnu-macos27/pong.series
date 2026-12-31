@@ -50,3 +50,4 @@ pong/macos-compat-lib-mount.patch
 pong/jetsam-thread-wake-guard.patch
 pong/kqueue-wl-discover-only.patch
 pong/rootvnode-union-refcount.patch
+pong/macos-vmm-hide-wildcard.patch
