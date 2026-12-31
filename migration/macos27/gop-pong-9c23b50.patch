@@ -1,5 +1,5 @@
 diff --git a/NativeLegacyDisplay.cpp b/NativeLegacyDisplay.cpp
-index 522e5ba..27356eb 100644
+index f131a0e..739eff0 100644
 --- a/NativeLegacyDisplay.cpp
 +++ b/NativeLegacyDisplay.cpp
 @@ -1,3 +1,5 @@
@@ -17,7 +17,7 @@ index 522e5ba..27356eb 100644
  #include "NativeLatchSchedule.h"
  #include "NativeScanReturn.h"
  #include "NativeSnapshotPin.h"
-@@ -40,6 +44,22 @@ extern "C" void native_legacy_registration_observed(IOService *);
+@@ -41,6 +45,22 @@ extern "C" void native_legacy_registration_observed(IOService *);
  extern "C" void native_legacy_swap_stage(unsigned);
  extern "C" void native_legacy_client_enter(task_t,uint32_t);
  extern "C" void native_legacy_client_observed(IOReturn,IOUserClient *);
@@ -40,7 +40,7 @@ index 522e5ba..27356eb 100644
  extern "C" void native_legacy_pm_observed(unsigned,IOReturn,unsigned long);
  #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
  extern "C" void vc_progress_set(boolean_t enable,uint32_t vc_delay);   // osfmk/console/video_console.h
-@@ -399,8 +419,8 @@ extern "C" {volatile uint64_t native_legacy_swap_timeouts;}
+@@ -403,8 +423,8 @@ extern "C" {volatile uint64_t native_legacy_swap_timeouts;}
  extern "C" void native_legacy_vsync_notify(void *display,uint64_t timestamp,uint64_t continuousTime,uint64_t interval);
  // The panel's refresh rate in Hz for the tick and the refresh properties below (0: none, the render server's own 1/60 s). By default
  // boot-arg vsync; a platform may answer otherwise (its display device's mode).
@@ -51,7 +51,7 @@ index 522e5ba..27356eb 100644
  }
  // The unchanged original setDisplayRefreshProperties: publishes IOMFBDisplayRefresh from slot 301 (getRefreshAttributes below).
  extern "C" bool native_legacy_set_refresh_properties(void *display);
-@@ -415,7 +435,11 @@ static inline bool nativeBgra(uint32_t format,uint32_t planes) {
+@@ -419,7 +439,11 @@ static inline bool nativeBgra(uint32_t format,uint32_t planes) {
  // 64-bit RGBA half float ('RGhA', one plane): iPadOS 27's render server picks it for this panel's framebuffer once a Metal device renders
  // (every Metal frame was refused while only BGRA was taken). The copy converts it to the scanout's BGRA (convertHalfRows below).
  static inline bool nativeHalf(uint32_t format,uint32_t planes) {return format==0x52476841 && !planes;}
@@ -64,7 +64,7 @@ index 522e5ba..27356eb 100644
  static inline bool nativeYuvPlaneBindingsPresent() {
      return &native_legacy_surface_plane_offset && &native_legacy_surface_plane_stride &&
             &native_legacy_surface_plane_width && &native_legacy_surface_plane_height &&
-@@ -523,20 +547,80 @@ static uint8_t *halfTable() {
+@@ -527,20 +551,80 @@ static uint8_t *halfTable() {
      return table;
  }
  // Rows of RGBA half floats to the scanout's BGRA rows (alpha opaque). Returns false when the table cannot be made or a row runs past either end.
@@ -152,7 +152,7 @@ index 522e5ba..27356eb 100644
      }
      return true;
  }
-@@ -561,7 +645,8 @@ extern "C" OSObject *native_legacy_ioav_color(uint32_t standardType,uint32_t dep
+@@ -565,7 +649,8 @@ extern "C" OSObject *native_legacy_ioav_color(uint32_t standardType,uint32_t dep
  // IOAVElement: its ID (u64) and score (u32); the byte after the score marks an invalid score (IOAVElement::init clears the ID,
  // copyProperties reads all three, hasValidScore tests the byte, 26C5035r).
  static constexpr unsigned kIOAVElementID=16,kIOAVElementScore=24;
@@ -162,24 +162,25 @@ index 522e5ba..27356eb 100644
  #endif
  static const NativeDpuBackendOps *gDpuBackendOps=nullptr;
  extern "C" volatile uint64_t native_legacy_relbuf_notified=0;
-@@ -571,11 +656,14 @@ class NativeLegacyDisplay;
+@@ -575,6 +660,7 @@ class NativeLegacyDisplay;
  static NativeLegacyDisplay *gDirectDisplay=nullptr;
  static IOLock *gSnapshotLock=nullptr;
  extern "C" void native_legacy_direct_snapshot(void);
 +extern "C" void pong_macos_display_uuid(char *text);
-+
+ // Canonical PM standby lock hierarchy:
+ //   workLoopGate -> gStandbyNotifyLock -> gBlankIntentLock -> lifecycleLock
+ // Blocking sheng_display_standby_wait_awake() executes strictly off-gate and outside all locks.
+@@ -699,6 +785,8 @@ static bool armVblankFor(uint64_t id,bool enable) {
+ }
  class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
      OSDeclareDefaultStructors(NativeLegacyDisplay)
 +    friend void pong_macos_display_uuid(char *text);
++    bool dpuReady=false;
      IOMemoryMap *bootMapping=nullptr;
      void *shadow=nullptr;uint64_t shadowBytes=0;bool shadowValid=false;
--    bool primary=false;
-+    bool primary=false,dpuReady=false;
-     bool logicalPM=false;
-     bool transferred=false;
-     // Every request the validator accepted and the family has not retired yet. A client may submit swap N+1 while swap N is still on the GPU
-@@ -1216,7 +1304,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
-             sheng_dpu_vblank_arm(false);
+     bool primary=false;
+@@ -1389,7 +1477,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+             (void)armVblankFor(vblankOwnerId,false);
          }
      }
 -    static constexpr uint32_t kVig[2]={0x4000,0x6000},kCtlFlush=0x15018,kBootIova=0xb8000000U,kBootStride=0x2fa0;
@@ -187,7 +188,7 @@ index 522e5ba..27356eb 100644
      static void fenceWakeCallback(void *ctx) {
          auto *d=static_cast<NativeLegacyDisplay *>(ctx);
          if(d && d->fenceWakeSource)d->fenceWakeSource->interruptOccurred(nullptr,nullptr,0);
-@@ -1286,31 +1374,124 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+@@ -1460,26 +1548,117 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
              publishOneLayer();
          }
      }
@@ -280,7 +281,7 @@ index 522e5ba..27356eb 100644
      void startDirect() {
 -        unsigned mode=2;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
 -        if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary) {
--            publishOneLayer();removeProperty("IOMFBDisableFlip");return;
+-            publishOneLayer();return;
 +        if(!dpuReady || !fenceTimer) {
 +            IOLog("Pong DPU ML FAIL: dpuReady=%u fenceTimer=%u (no single-layer fallback)\n",unsigned(dpuReady),unsigned(fenceTimer!=nullptr));
 +            return;
@@ -297,7 +298,7 @@ index 522e5ba..27356eb 100644
 -            if(addedLatch)loop->removeEventSource(latchTimer);
 -            if(addedFence)loop->removeEventSource(fenceTimer);
 -            OSSafeReleaseNULL(mdpMap);OSSafeReleaseNULL(latchTimer);OSSafeReleaseNULL(fenceTimer);
--            publishOneLayer();removeProperty("IOMFBDisableFlip");return;
+-            publishOneLayer();return;
 +        if(!latchTimer || loop->addEventSource(latchTimer)!=kIOReturnSuccess) {
 +            OSSafeReleaseNULL(latchTimer);
 +            IOLog("Pong DPU ML FAIL: latchTimer unavailable (no single-layer fallback)\n");
@@ -319,15 +320,17 @@ index 522e5ba..27356eb 100644
 +        pong_macos_dpu_set_complete_hook(&NativeLegacyDisplay::dpuIrqWake,this);
          const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
          if(ops) {
+             bool physOff=false;
+@@ -1489,6 +1668,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
              uint32_t w=0,h=0;getDisplayDimensions(&w,&h);
-             if(ops->start && ops->start(ops->context,w,h,vsyncHz?vsyncHz:native_legacy_refresh_hz())) {
+             if(startReady && ops->start && ops->start(ops->context,w,h,vsyncHz?vsyncHz:native_legacy_refresh_hz())) {
                  backendActive=true;
 +            } else {
-+                IOLog("Pong DPU ML FAIL: ops->start(%ux%u) returned false\n",w,h);
++                IOLog("Pong DPU ML FAIL: ops->start(%ux%u) startReady=%u returned false\n",w,h,unsigned(startReady));
              }
          }
          // Multi-layer gating: requires active backend with kCapMultiLayer and effective dpu-layers > 1.
-@@ -1351,6 +1532,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+@@ -1529,6 +1710,8 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
                  }
                  ml=state;
                  publishMultiLayerProperties();
@@ -336,16 +339,25 @@ index 522e5ba..27356eb 100644
              } else {
                  if(lock)IOSimpleLockFree(lock);
                  if(state)IOFree(state,sizeof(MultiLayerState));
-@@ -2044,7 +2227,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+@@ -2053,7 +2236,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
              native_adreno_arm_display_watch(e1SurfTarget[0],e1SurfTarget[1],fenceTarget,useSurf);
              fenceTimer->setTimeoutUS(12000);
-         } else {
+         } else if(fenceTimer) {
 -            fenceTimer->setTimeoutUS(200);
 +            fenceTimer->setTimeoutUS(100);
+         } else {
+             disarmFenceWatch();
          }
-         return false;
-     }
-@@ -2191,11 +2374,42 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+@@ -2233,7 +2416,7 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+             native_adreno_arm_display_watch(e1SurfTarget[0],e1SurfTarget[1],fenceTarget,useSurf);
+             fenceTimer->setTimeoutUS(12000);
+         } else if(fenceTimer) {
+-            fenceTimer->setTimeoutUS(200);
++            fenceTimer->setTimeoutUS(100);
+         } else {
+             disarmFenceWatch();
+         }
+@@ -2397,6 +2580,21 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
              break;
          }
      }
@@ -366,7 +378,9 @@ index 522e5ba..27356eb 100644
 +    }
      static void latchFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->latchTick();}
      void latchTick() {
-         if(!latchRequest)return;
+         // Dispatch armed deferred-wake polling before latch processing so a failed wake
+@@ -2418,6 +2616,22 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         }
          const uint64_t latchNow=mach_absolute_time();
          uint64_t ns=0;absolutetime_to_nanoseconds(latchNow-latchStart,&ns);
 +        if(!mdp) {
@@ -388,23 +402,24 @@ index 522e5ba..27356eb 100644
          const bool late=ns>=50000000ull;
          const uint32_t flush=mdp?mdp[kCtlFlush/4]:0u;
          const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE);
-@@ -2525,6 +2739,7 @@ public:
-         if(loop)loop->runAction(action,this,&args);else finishGpuSwap(status);
+@@ -3704,6 +3918,7 @@ public:
+         if(args.hadPresenter)release();
      }
      void free() override {
 +        pong_macos_dpu_set_complete_hook(nullptr,nullptr);dropKeptSourceMaps();
-         stopVsync();
-         if(directPages){IOFreeData(directPages,size_t(directPagesCap?directPagesCap:8192u)*sizeof(uint64_t));directPages=nullptr;directPagesCap=0;}
-         if(ml) {
-@@ -2607,15 +2822,17 @@ public:
-         vsyncPllAnchor=0;latchCoarseWake=false;periodEst.reset();measuredPeriod=0;lastConfirmedLatchAbs=0;
-         directOn=false;gPanelBlanked=false;
-         if(logicalPM){PMstop();logicalPM=false;}
--        primary=false;IOMobileFramebufferLegacy::stop(provider);OSSafeReleaseNULL(bootMapping);
-+        dropKeptSourceMaps();primary=false;IOMobileFramebufferLegacy::stop(provider);OSSafeReleaseNULL(bootMapping);
-     }
-     // The panel is already lit by the firmware's GOP framebuffer, which is the one thing the original code's power-state word (the "powered" word
-     // of the state pair) is meant to say; the platform subclass that normally writes it is not part of this
+         // Close PM admission and drain all workers/calls BEFORE freeing shared state (M5).
+         {
+             StandbySpinGuard lguard(lifecycleLock);
+@@ -3992,7 +4207,7 @@ public:
+         }
+         if(needPmStop){PMstop();{StandbySpinGuard lguard(lifecycleLock);__atomic_store_n(&logicalPM,false,__ATOMIC_RELEASE);}}
+         { StandbySpinGuard guard(gBlankIntentLock); primary=false; }
+-        IOMobileFramebufferLegacy::stop(provider);OSSafeReleaseNULL(bootMapping);
++        dropKeptSourceMaps();IOMobileFramebufferLegacy::stop(provider);OSSafeReleaseNULL(bootMapping);
+         if(primarySingletonClaimed)releasePrimarySingleton();
+         {
+             StandbySpinGuard lguard(lifecycleLock);
+@@ -4005,8 +4220,10 @@ public:
      // port, so without it the user client's wait (selector 6) answers kIOReturnBusy forever and the compositor never presents. This is the
      // original state setter (the virtual the original code calls with this same request shape) with only the powered word named.
      void announcePoweredByFirmware() {
@@ -417,21 +432,19 @@ index 522e5ba..27356eb 100644
      }
      bool start(IOService *provider) override {
          unsigned observe=0;
-@@ -2637,7 +2854,12 @@ public:
+@@ -4028,7 +4245,11 @@ public:
          gopLatch2Stage=(gopVsyncPll && latch2Stage!=0);
          unsigned tpMode=0;PE_parse_boot_argn("gop-timed-present",&tpMode,sizeof(tpMode));
          gopTimedPresent=(tpMode!=0);
--        startVsync();startDirect();return true;
 +        startFenceTimer();
-+        startVsync();startDirect();
+         startVsync();startDirect();
 +#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
 +        attachDisplayObject();
 +#endif
-+        return true;
-     }
-     // CoreAnimation reads how many layers the display scans out from IOMFBNumLayers (MaxNumLayers). Without the property it may hand a
-     // full-screen layer (an app's Metal layer) to the display as a detached layer of its own, copied through the IOSurfaceAccelerator
-@@ -2763,7 +2985,7 @@ public:
+         if(!latchTimer && !wakeTimer) {
+             if(IOWorkLoop *loop=getWorkLoop()) {
+                 if(IOTimerEventSource *wt=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::wakeFired)) {
+@@ -4461,7 +4682,7 @@ public:
          // Nothing in the family publishes IOMFBDisplayRefresh (its platform subclass does), and without it the render server keeps its own
          // 1/60 s heartbeat (int-210: refresh=0). Publish it before any client can find the display, only when vsync asks for more.
          unsigned hz=native_legacy_refresh_hz();
@@ -440,7 +453,7 @@ index 522e5ba..27356eb 100644
          {
              unsigned blCtrl=1;PE_parse_boot_argn("backlight-control",&blCtrl,sizeof(blCtrl));
              if(blCtrl!=0)setProperty("NativeSandboxGrantProcess","backboardd,WindowServer,corebrightnessd");
-@@ -2786,12 +3008,18 @@ public:
+@@ -4484,12 +4705,18 @@ public:
      bool getRefreshAttributes(uint64_t *words,bool fixed) override {
          if(!IOMobileFramebufferLegacy::getRefreshAttributes(words,fixed) || !words)return false;
          unsigned hz=native_legacy_refresh_hz();
@@ -462,7 +475,7 @@ index 522e5ba..27356eb 100644
          native_legacy_vsync_observed(5,hz);
          return true;
      }
-@@ -3071,6 +3299,18 @@ public:
+@@ -4832,6 +5059,18 @@ public:
          native_legacy_direct[7]=native_legacy_direct[7]+1;
          // Single linear/half-float layer on slot 0 can safely fall through to the existing GPU/CPU fallback path;
          // multi-layer (>1), YUV, or hard-rejected UBWC swaps must never fall back to linear 2-pipe kVig[2] or CPU copy.
@@ -481,10 +494,10 @@ index 522e5ba..27356eb 100644
          if(!hardUbwcReject && plan.activeMask==1u && plan.layers[0].surface && !plan.layers[0].video.enabled() &&
             nativeScanoutFormat(plan.layers[0].format,plan.layers[0].planes)) {
              return false;
-@@ -3116,6 +3356,14 @@ public:
-                 native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;
+@@ -4909,6 +5148,14 @@ public:
+                     return;
+                 }
              }
-             if(snapshotPin.deferFallbackKickIfActive())return;
 +            if(directOn && !mdp) {
 +                if(latchRequest){stat(5);return;}
 +                if(!presentPanel(request,nullptr,0,0,false))return;
@@ -496,7 +509,7 @@ index 522e5ba..27356eb 100644
              if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
              if(!native_legacy_fill_pixels(reinterpret_cast<volatile void *>(bootMapping->getVirtualAddress()),
                  bootMapping->getLength(),blank.v_rowBytes,bw,bh,0xff000000U)) {
-@@ -3143,21 +3391,28 @@ public:
+@@ -4936,21 +5183,28 @@ public:
          memcpy(dstRect,reinterpret_cast<const unsigned char *>(request)+kRequestRect1,sizeof(dstRect));
          const uint64_t surfW=native_legacy_surface_width(surface),surfH=native_legacy_surface_height(surface);
          const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
@@ -531,7 +544,7 @@ index 522e5ba..27356eb 100644
          const bool nativeFull=native_legacy_is_full_rect(srcRect,width,height) &&
              native_legacy_is_full_rect(dstRect,width,height) && surfW>=width && surfH>=height;
          // The diagnostic renderer repaints the page over the scanout until it is told the system owns the display; the GPU path needs that as much
-@@ -3166,8 +3421,8 @@ public:
+@@ -4959,8 +5213,8 @@ public:
              if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
          }
          noteSurface(surface,memory);
@@ -542,7 +555,7 @@ index 522e5ba..27356eb 100644
              // whether a compositor writes linear or encoded values (a mid grey is 0.214 linear and 0.5 encoded).
              static uint32_t tick;
              if((tick++&31)==0) {
-@@ -3180,7 +3435,8 @@ public:
+@@ -4973,7 +5227,8 @@ public:
                  }
              }
          }
@@ -552,7 +565,7 @@ index 522e5ba..27356eb 100644
          if(phase1) {
              Phase1Write update;
              if(obsGet(5)!=sourceStride) {
-@@ -3189,7 +3445,7 @@ public:
+@@ -4982,7 +5237,7 @@ public:
              }
              obsSet(6,format);obsSet(7,planes);
          }
@@ -561,16 +574,16 @@ index 522e5ba..27356eb 100644
              const int slot=directSlot(surface,memory);
              if(!gpuWrote(request,slot>=0?&directSlots[slot]:nullptr,&pendingE1)) {transferred=true;return;}
              if(slot>=0) {
-@@ -3230,7 +3486,7 @@ public:
-         directToBoot();
-         noteScanTaken(request,&scanBlank);
-         stat(7);note(7,-1,request);
--        if(nativeFull && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
-+        if(!xr10 && !(directOn && !mdp) && !sourceOffset && nativeFull && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
-             // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
+@@ -5037,7 +5292,7 @@ public:
+         const bool bypassThisFrame=gpuBypass;
+         gpuBypass=false;
+         gpuPrevShadowValid=shadowValid;
+-        if(nativeFull && !bypassThisFrame && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
++        if(!xr10 && !(directOn && !mdp) && !sourceOffset && nativeFull && !bypassThisFrame && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
+             // The GPU writes the scanout memory behind the CPU's back: prior shadow state was
+             // saved above so an undelivered withdrawal can restore it safely (m2).
              native_legacy_swap_stage(1);countFormat(half?7:6);
-             obsPath(half?3:2);
-@@ -3247,11 +3503,26 @@ public:
+@@ -5055,11 +5310,26 @@ public:
          }
          // Surfaces may be write-combined (iPadOS 27 display surfaces are): reading them uncached costs seconds per frame. Read through
          // a cacheable view, after cleaning and invalidating it so lines from the previous frame are not reused.
@@ -599,7 +612,7 @@ index 522e5ba..27356eb 100644
          if(!nativeFull) {
              if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
              uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
-@@ -3270,11 +3541,11 @@ public:
+@@ -5078,11 +5348,11 @@ public:
              finishTransfer(request,false,mach_absolute_time());
              return;
          }
@@ -614,7 +627,7 @@ index 522e5ba..27356eb 100644
                  OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;
              }
              __asm__ volatile("dsb sy" ::: "memory");
-@@ -3380,7 +3651,7 @@ public:
+@@ -5223,7 +5493,7 @@ public:
          IOMobileFramebufferLegacy::completeCurrentSwap();
          pendingSwapTime=0;
          pendingSwapAbsTime=0;
@@ -623,7 +636,7 @@ index 522e5ba..27356eb 100644
          native_legacy_retirement_observed(this);
          return true;
      }
-@@ -3461,6 +3732,51 @@ public:
+@@ -5328,6 +5598,51 @@ public:
      }
  #endif
  #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
@@ -675,26 +688,28 @@ index 522e5ba..27356eb 100644
      // macOS: the family calls this slot (notify_swap_done_gated) as the current swap completes. Its swap info goes to the clients
      // that asked for it (swap_info_notify_dispatch_gated, which calls doSwapInfoNotify per request) unless notifications are held,
      // then the held ones go first. Layout and words as the virtual-machine display fills them: swap ID, then the family's swap time,
-@@ -3802,6 +4118,18 @@ public:
-                             else reason=3;
-                         }
-                     }
-+                    if(!accepted && pong_macos_dpu_multilayer_active()) {
-+                        static uint32_t sValRejLog;
-+                        if(sValRejLog++<16) {
-+                            OSObject *s0=surfaces[0];
-+                            IOLog("Pong DPU ML validate reject #%u: reason=%u updated=%#x mask=%#x l0_fmt=%#x l0_pl=%u l0_str=%llu l0_edge=%u l0_rot=%u l0_se=%#x l0_edr=%u\n",
-+                                  sValRejLog,reason,updated,plan.activeMask,
-+                                  s0?native_legacy_surface_format(s0):0u,
-+                                  s0?native_legacy_surface_planes(s0):0u,
-+                                  s0?(unsigned long long)nativeSurfaceStride(s0):0ull,
-+                                  word(0x214u),word(0x268u),word(0x258u),unsigned(bytes[0x22du+8u]&1u));
-+                        }
-+                    }
-                 }
+@@ -5769,6 +6084,20 @@ public:
+                 const unsigned depth=validatedCount();if(depth>native_legacy_swapstat[15])native_legacy_swapstat[15]=depth;
              }
+         } else {
++            if(pong_macos_dpu_multilayer_active() && request) {
++                static uint32_t sValRejLog;
++                if(sValRejLog++<16) {
++                    const auto *rb=reinterpret_cast<const unsigned char *>(request);
++                    auto rword=[&](unsigned off){uint32_t v=0;memcpy(&v,rb+off,4);return v;};
++                    OSObject *s0=nullptr;memcpy(&s0,rb+kRequestSurfaces,sizeof(s0));
++                    IOLog("Pong DPU ML validate reject #%u: reason=%u updated=%#x mask=%#x l0_fmt=%#x l0_pl=%u l0_str=%llu l0_edge=%u l0_rot=%u l0_se=%#x l0_edr=%u\n",
++                          sValRejLog,reason,rword(kRequestMasks),plan.activeMask,
++                          s0?native_legacy_surface_format(s0):0u,
++                          s0?native_legacy_surface_planes(s0):0u,
++                          s0?(unsigned long long)nativeSurfaceStride(s0):0ull,
++                          rword(0x214u),rword(0x268u),rword(0x258u),unsigned(rb[0x22du+8u]&1u));
++                }
++            }
+             removeValidated(request);
          }
-@@ -3851,15 +4179,17 @@ public:
+         native_legacy_swap_validation_observed(accepted,reason,request,firstSurface);
+@@ -5806,15 +6135,17 @@ public:
                      IOMemoryDescriptor *memory=native_legacy_surface_descriptor(surface);
                      const uint64_t surfW=native_legacy_surface_width(surface),surfH=native_legacy_surface_height(surface);
                      const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
@@ -717,7 +732,7 @@ index 522e5ba..27356eb 100644
                      } else {
                          if(!nativeScanoutFormat(format,planes)) {countFormat(3);native_legacy_formats[4]=format;}
                          native_legacy_surface_rejected(surfW,surfH,format,planes,native_legacy_surface_stride(surface),
-@@ -3941,16 +4271,29 @@ public:
+@@ -5903,16 +6234,29 @@ public:
          bool valid=mapping->getVirtualAddress() && mapping->getPhysicalAddress()==video.v_baseAddr &&
                     mapping->getLength()==video.v_rowBytes*video.v_height;
          if(valid) {
@@ -750,7 +765,7 @@ index 522e5ba..27356eb 100644
  #if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS
                  if(valid && !publishDisplayAttributes(width,height))IOLog("NativeLegacyDisplay: display attributes not published\n");
                  if(valid)publishDisplayContainer(width,height);
-@@ -3985,30 +4328,42 @@ public:
+@@ -5947,30 +6291,42 @@ public:
      // has no timing generator), and the pixel clock from it. The color element is 8-bit RGB SDR with sRGB chromaticities. The
      // physical size comes only from the provider's dot pitch; without one it is left out, as no panel size is known here.
      bool publishDisplayAttributes(uint32_t width,uint32_t height) {
@@ -808,7 +823,7 @@ index 522e5ba..27356eb 100644
                 !putString(product,"ProductName","UniXNU Display"))break;
              if(!putPoint(chromaticity,"Red",41943,21627) || !putPoint(chromaticity,"Green",19661,39322) ||
                 !putPoint(chromaticity,"Blue",9830,3932) || !putNumber(white,"Gamma",144179))break;
-@@ -4018,12 +4373,9 @@ public:
+@@ -5980,12 +6336,9 @@ public:
                 !putNumber(attributes,"ContinuousFrequencySupport",3) ||
                 !putNumber(attributes,"NativeFormatHorizontalPixels",width) || !putNumber(attributes,"NativeFormatVerticalPixels",height) ||
                 !putNumber(attributes,"PreciseAspectRatio",((uint64_t)width<<16)/height))break;
@@ -824,30 +839,32 @@ index 522e5ba..27356eb 100644
              if(!putString(transport,"Upstream","Other") || !putString(transport,"Downstream","Other"))break;
              if(!putNumber(source,"MaxSrcBufferWidth",16384) || !putNumber(source,"MaxSrcBufferHeight",16384) ||
                 !putNumber(source,"MaxSrcRectWidth",8192) || !putNumber(source,"MaxSrcRectTotal",0) ||
-@@ -4031,12 +4383,29 @@ public:
-             if(!putNumber(scaling,"RGBLayer_MinScaleFraction",4) || !putNumber(scaling,"RGBLayer_MaxScale",4))break;
+@@ -5997,14 +6350,31 @@ public:
+             // swap validation rejects the new dimensions and the panel falls back to the boot framebuffer.
              done=setProperty("DisplayAttributes",attributes) && setProperty("Transport",transport) && setProperty("ColorElements",colors) &&
                   setProperty("TimingElements",timings) && setProperty("PreferredTimingElements",timings) &&
 -                 setDigitalOutMode(kDisplayColorID,kDisplayTimingID)==kIOReturnSuccess &&
 +                 setDigitalOutMode(kDisplayColorID,activeHz==60u?kDisplayTiming60ID:activeHz==90u?kDisplayTiming90ID:kDisplayTiming120ID)==kIOReturnSuccess &&
-                  setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling);
+                  setProperty("IOMFBMaxSrcPixels",source) && setProperty("IOMFBScalingLimits",scaling) &&
+                  setProperty("IOMFBSupportsRotation",kOSBooleanFalse) && setProperty("SupportsRotation",kOSBooleanFalse) &&
+                  setProperty("IOMFBDisableFlip",kOSBooleanTrue);
          } while(false);
-+            if(done && pong_macos_dpu_multilayer_active() && !pong_macos_display_landscape()) {
-+                unsigned rotDeg=270u;
-+                PE_parse_boot_argn("pong-rotation",&rotDeg,sizeof(rotDeg));
-+                if(rotDeg==0u || rotDeg==90u || rotDeg==180u || rotDeg==270u) {
-+                    if(IORegistryEntry *chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane)) {
-+                        uint32_t rotVal=rotDeg;
-+                        if(OSData *rotData=OSData::withBytes(&rotVal,sizeof(rotVal))) {
-+                            chosen->setProperty("display-rotation",rotData);
-+                            rotData->release();
-+                        }
-+                        chosen->release();
++        if(done && pong_macos_dpu_multilayer_active() && !pong_macos_display_landscape()) {
++            unsigned rotDeg=270u;
++            PE_parse_boot_argn("pong-rotation",&rotDeg,sizeof(rotDeg));
++            if(rotDeg==0u || rotDeg==90u || rotDeg==180u || rotDeg==270u) {
++                if(IORegistryEntry *chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane)) {
++                    uint32_t rotVal=rotDeg;
++                    if(OSData *rotData=OSData::withBytes(&rotVal,sizeof(rotVal))) {
++                        chosen->setProperty("display-rotation",rotData);
++                        rotData->release();
 +                    }
-+                    setProperty("display-rotation",uint64_t(rotDeg),32);
-+                    IOLog("Pong display: native driver display-rotation=%u (chosen+IOMFB)\n",rotDeg);
++                    chosen->release();
 +                }
++                setProperty("display-rotation",uint64_t(rotDeg),32);
++                IOLog("Pong display: native driver display-rotation=%u (chosen+IOMFB)\n",rotDeg);
 +            }
++        }
          OSSafeReleaseNULL(attributes);OSSafeReleaseNULL(product);OSSafeReleaseNULL(chromaticity);OSSafeReleaseNULL(white);
          OSSafeReleaseNULL(transport);OSSafeReleaseNULL(source);OSSafeReleaseNULL(scaling);OSSafeReleaseNULL(colors);
 -        OSSafeReleaseNULL(timings);OSSafeReleaseNULL(timingColors);OSSafeReleaseNULL(color);OSSafeReleaseNULL(timing);
@@ -856,7 +873,7 @@ index 522e5ba..27356eb 100644
          return done;
      }
      // The display's container identifier, as macOS ties a touch screen to its display: WindowServer (WSHIDDisplayEventListener) takes
-@@ -4070,12 +4439,12 @@ public:
+@@ -6038,12 +6408,12 @@ public:
          static const uint8_t header[8]={0x00,0xff,0xff,0xff,0xff,0xff,0xff,0x00};
          memcpy(edid,header,8);
          edid[8]=0x55;edid[9]=0xd8;            // manufacturer "UNX", as the display attributes' ManufacturerID
@@ -873,7 +890,7 @@ index 522e5ba..27356eb 100644
          edid[21]=(uint8_t)((widthMm+5)/10>255?255:(widthMm+5)/10);edid[22]=(uint8_t)((heightMm+5)/10>255?255:(heightMm+5)/10);
          edid[23]=120;                          // gamma 2.2
          edid[24]=0x02;                         // RGB 4:4:4; the preferred timing is the native mode
-@@ -4083,8 +4452,10 @@ public:
+@@ -6051,8 +6421,10 @@ public:
          memcpy(edid+25,srgb,10);
          for(unsigned i=38;i<54;++i)edid[i]=0x01;   // no standard timings
          // Detailed timing: the derived reduced-blanking timing of publishDisplayAttributes (blanking 160 x 23, sync 32 x 6, front 48 x 3).
@@ -886,7 +903,7 @@ index 522e5ba..27356eb 100644
          uint64_t clock=(uint64_t)(width+hBlank)*(height+vBlank)*hz/10000;if(clock>0xffff)clock=0xffff;
          uint8_t *d=edid+54;
          d[0]=(uint8_t)clock;d[1]=(uint8_t)(clock>>8);
-@@ -4109,40 +4480,41 @@ public:
+@@ -6077,40 +6449,41 @@ public:
          // (WSHIDDisplayEventListener::handle_digitizer_added; macOS run41: "no usable displayUUID property; treating as no digitizer
          // added"), so the framebuffer gives the one the touch device publishes: the container UUID.
          {
@@ -936,22 +953,22 @@ index 522e5ba..27356eb 100644
              display->setName("NativeDisplay");
 -            attached=display->attach(self);
 +            ok=display->attach(this);
-+        }
-+        if(!ok) {
-+            IOLog("Pong display FAIL: native AppleDisplay properties refused\n");
-+            OSSafeReleaseNULL(object);
-+            return;
          }
 -        IOLog("NativeLegacyDisplay: display object %s (kext %d)\n",attached?"attached":"not attached",(int)loaded);
 -        OSSafeReleaseNULL(object);
 -        self->release();
 -        thread_terminate(current_thread());
++        if(!ok) {
++            IOLog("Pong display FAIL: native AppleDisplay properties refused\n");
++            OSSafeReleaseNULL(object);
++            return;
++        }
 +        IOLog("Pong display OK: native AppleDisplay attachment, primary=%u\n",primary);
 +        display->release();
      }
      // Family slots whose IOMobileFramebufferLegacy code answers kIOReturnUnsupported and that macOS's display clients call to bring
      // the display up, implemented as the virtual-machine display does. The mode is the one color and timing element published
-@@ -4151,7 +4523,18 @@ public:
+@@ -6119,7 +6492,18 @@ public:
      // disable Metal GPU cloning and require an AppleM2Scaler device, freezing the built-in screen when mirroring.
      uint32_t colorRemapMode=0;
      IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {
@@ -971,7 +988,17 @@ index 522e5ba..27356eb 100644
          uint32_t width=0,height=0;getDisplayDimensions(&width,&height);
          setProperty("DisplayWidth",width,32);setProperty("DisplayHeight",height,32);setProperty("DPTimingModeId",timingID,32);
          return kIOReturnSuccess;
-@@ -4237,5 +4620,12 @@ extern "C" void native_legacy_direct_snapshot(void) {
+@@ -6128,7 +6512,8 @@ public:
+     IOReturn getDigitalModeBlock(task_t,uint32_t block,uint32_t offset,const uint64_t *,uint32_t parameterCount,uint8_t *output,size_t length) const override {
+         // macOS IOMobileFramebufferGetDigitalOutMode queries the fixed 44-byte block 65.
+         if(block!=65)return kIOReturnUnsupported;
+-        const uint32_t mode[11]={0,uint32_t(kDisplayColorID),uint32_t(kDisplayTimingID)};
++        const uint64_t activeTiming=(vsyncHz==60u)?kDisplayTiming60ID:(vsyncHz==90u)?kDisplayTiming90ID:kDisplayTiming120ID;
++        const uint32_t mode[11]={0,uint32_t(kDisplayColorID),uint32_t(activeTiming)};
+         if(offset!=0 || parameterCount!=0 || !output || length!=sizeof(mode))return kIOReturnBadArgument;
+         if(!primary || !bootMapping)return kIOReturnNotReady;
+         memcpy(output,mode,sizeof(mode));
+@@ -6205,6 +6590,13 @@ extern "C" void native_legacy_direct_snapshot(void) {
      if(NativeLegacyDisplay *d=__atomic_load_n(&gDirectDisplay,__ATOMIC_ACQUIRE))d->snapshotLocked();
      IOLockUnlock(lock);
  }
@@ -983,4 +1010,5 @@ index 522e5ba..27356eb 100644
 +             bytes[8],bytes[9],bytes[10],bytes[11],bytes[12],bytes[13],bytes[14],bytes[15]);
 +}
  IOService *native_legacy_display_allocate(void) {return new NativeLegacyDisplay;}
- extern "C" void native_legacy_gpu_complete(void *display,int status) {if(display)static_cast<NativeLegacyDisplay *>(display)->gpuComplete(status);}
+ extern "C" bool native_legacy_gpu_offer_admit(void *display) {return display && static_cast<NativeLegacyDisplay *>(display)->admitGpuOffer();}
+ extern "C" void native_legacy_gpu_bind(void *display,IOService *presenter) {if(display && presenter)static_cast<NativeLegacyDisplay *>(display)->bindGpuPresenter(presenter);}

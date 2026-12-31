@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Weak defaults for optional upstream weak_import hooks from ArmCpu (13a27d4),
-// RamBlock (847e720), and GopFramebuffer (53f49cd) that ld64 rejects as
+// RamBlock (847e720), and GopFramebuffer (9c23b50) that ld64 rejects as
 // unresolved in static arm64e -mkernel links on Pong.
 #include <stdint.h>
 
@@ -47,6 +47,8 @@ uint64_t native_legacy_surface_plane_element(void *, uint32_t) { return 0; }
 uint64_t native_legacy_surface_plane_size(void *, uint32_t) { return 0; }
 void *native_legacy_surface_copy_value(void *, const char *, uint32_t *) { return nullptr; }
 
+bool sheng_display_standby_mmio_ready(void) { return true; }
+bool native_gop_gpu_withdraw(void *, void *) { return false; }
 void sheng_display_standby_wait_awake(void) {}
 int sheng_dpu_vblank_register(void (*)(void *), void *) { return -1; }
 void sheng_dpu_vblank_arm(bool) {}
