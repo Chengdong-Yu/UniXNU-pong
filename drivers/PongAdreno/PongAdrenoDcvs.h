@@ -6,6 +6,7 @@
  */
 #pragma once
 #include <IOKit/IOLib.h>
+#include <stdint.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
@@ -14,6 +15,7 @@
 #include "PongAdrenoPower.h"
 extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern "C" int32_t pong_soc_hottest_mc_get(void) __attribute__((weak_import));
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 extern "C" uint32_t pong_touch_activity_count(void);
 #else
@@ -60,7 +62,7 @@ static void worker(void *,wait_result_t) {
     }
     uint64_t lastBusy=0;
     if(!busyTicks(lastBusy)){IOLog("Pong GPU DCVS: SKIP counter read failed\n");stop();}
-    unsigned span=1,boostMs=400,floorPct=40,activePct=100,idleMs=1000;
+    unsigned span=1,boostMs=400,floorPct=40,activePct=60,idleMs=1000;
     PE_parse_boot_argn("pong_gpu_dcvs_span",&span,sizeof span);
     PE_parse_boot_argn("pong_gpu_boost_ms",&boostMs,sizeof boostMs);
     PE_parse_boot_argn("pong_gpu_floor_pct",&floorPct,sizeof floorPct);
@@ -130,8 +132,16 @@ static void worker(void *,wait_result_t) {
             const unsigned wake=levelFor(doubled>minimum?doubled:minimum);if(wanted<wake)wanted=wake;
         }
         const bool panelOff=(&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off,__ATOMIC_ACQUIRE)!=0);
+        const int32_t socMc=&pong_soc_hottest_mc_get?pong_soc_hottest_mc_get():INT32_MIN;
+        const unsigned thermCap=(socMc!=INT32_MIN && socMc>=103000)?floor:
+            (socMc!=INT32_MIN && socMc>=99000)?levelFor(uint64_t(levels[top].mhz)*65/100):
+            (socMc!=INT32_MIN && socMc>=95000)?levelFor(uint64_t(levels[top].mhz)*80/100):top;
         if(panelOff){touchEnd=0;wakeEnd=0;wanted=floor;}
-        else if(wanted<((activeMask || pending)?activeFloor:floor))wanted=(activeMask || pending)?activeFloor:floor;
+        else {
+            const unsigned effFloor=(activeMask || pending)?(activeFloor<=thermCap?activeFloor:thermCap):floor;
+            if(wanted<effFloor)wanted=effFloor;
+            if(wanted>thermCap)wanted=thermCap;
+        }
         wasPanelOff=panelOff;
         wasActive=!panelOff && (activeMask!=0 || pending || now<touchEnd || now<wakeEnd);
         if(wanted!=current) {

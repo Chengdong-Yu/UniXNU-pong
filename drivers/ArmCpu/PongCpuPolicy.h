@@ -9,6 +9,7 @@
  */
 #pragma once
 #include <IOKit/IOLib.h>
+#include <stdint.h>
 #include <IOKit/IODeviceMemory.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
@@ -18,7 +19,89 @@ extern "C" uint32_t pong_touch_activity_count(void) __attribute__((weak_import))
 extern "C" uint32_t pong_gpu_submission_count(void) __attribute__((weak_import));
 extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+static volatile int32_t gPongSocHottestMc = INT32_MIN;
+extern "C" int32_t pong_soc_hottest_mc_get(void) {
+    return __atomic_load_n(&gPongSocHottestMc, __ATOMIC_RELAXED);
+}
 namespace PongCpuPolicy {
+struct TsensCtrl {
+    uint64_t tm_base, srot_base;
+    IOMemoryMap *tm_map = nullptr, *srot_map = nullptr;
+    volatile uint32_t *tm = nullptr, *srot = nullptr;
+    uint32_t ctrl = 0;
+    bool live = false;
+};
+// Live SM8475 recovery DT bases: thermal-sensor@c263000 (SROT c222000) & @c265000 (SROT c223000).
+static TsensCtrl tsens[2] = {{0x0c263000ull, 0x0c222000ull}, {0x0c265000ull, 0x0c223000ull}};
+static void prepareTsens() {
+    unsigned mapped = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        auto mTm = IODeviceMemory::withRange(tsens[i].tm_base, 0x1000);
+        auto mSr = IODeviceMemory::withRange(tsens[i].srot_base, 0x1000);
+        if (mTm) { tsens[i].tm_map = mTm->map(kIOMapAnywhere | kIOMapInhibitCache); mTm->release(); }
+        if (mSr) { tsens[i].srot_map = mSr->map(kIOMapAnywhere | kIOMapInhibitCache); mSr->release(); }
+        tsens[i].tm = tsens[i].tm_map ? reinterpret_cast<volatile uint32_t *>(tsens[i].tm_map->getVirtualAddress()) : nullptr;
+        tsens[i].srot = tsens[i].srot_map ? reinterpret_cast<volatile uint32_t *>(tsens[i].srot_map->getVirtualAddress()) : nullptr;
+        if (tsens[i].tm && tsens[i].srot) {
+            const uint32_t ctrl = tsens[i].srot[0x4 / 4];
+            if (ctrl & 1u) {
+                tsens[i].ctrl = ctrl;
+                tsens[i].live = true;
+                ++mapped;
+            }
+        }
+    }
+    IOLog("Pong TSENS: mapped=%u/2 controllers (read-only SM8475 thermal protection)\n", mapped);
+}
+static inline int32_t tsensDecodeMc(uint32_t status) {
+    const uint32_t field = status & 0xfffu;
+    const int32_t tenths = (field & 0x800u) ? (int32_t)field - 0x1000 : (int32_t)field;
+    return tenths * 100;
+}
+static int32_t sampleTsensHottestMc(unsigned *outCtrl = nullptr, unsigned *outSensor = nullptr) {
+    int32_t hottest = INT32_MIN;
+    unsigned hotC = 0, hotS = 0;
+    for (unsigned c = 0; c < 2; ++c) {
+        if (!tsens[c].live) continue;
+        for (unsigned s = 0; s < 16; ++s) {
+            if (!(tsens[c].ctrl & (1u << (3u + s)))) continue;
+            uint32_t st[3] = {};
+            unsigned n = 0;
+            do { st[n] = tsens[c].tm[(0xa0u + 4u * s) / 4u]; }
+            while (!(st[n++] & (1u << 21)) && n < 3u);
+            int32_t mc = INT32_MIN;
+            bool ok = false;
+            for (unsigned k = 0; k < n; ++k) {
+                if (st[k] & (1u << 21)) { mc = tsensDecodeMc(st[k]); ok = true; break; }
+            }
+            if (!ok) {
+                for (unsigned k = 1; k < n; ++k) {
+                    if ((st[k] & 0xfffu) == (st[k - 1] & 0xfffu)) { mc = tsensDecodeMc(st[k]); ok = true; break; }
+                }
+            }
+            if (ok && mc >= -20000 && mc <= 130000 && mc > hottest) {
+                hottest = mc;
+                hotC = c;
+                hotS = s;
+            }
+        }
+    }
+    if (outCtrl) *outCtrl = hotC;
+    if (outSensor) *outSensor = hotS;
+    return hottest;
+}
+// Performance-first thermal guard: full speed below 95 C; smooth trim 95..100 C; firm clamp 100..104 C.
+static unsigned thermalCapPct(unsigned di, int32_t mc) {
+    if (mc == INT32_MIN || mc < 95000) return 100u;
+    if (di == 0u) {
+        if (mc >= 104000) return 40u;
+        if (mc >= 100000) return 65u - unsigned((mc - 100000) * 25 / 4000);
+        return 100u - unsigned((mc - 95000) * 35 / 5000);
+    }
+    if (mc >= 104000) return 45u;
+    if (mc >= 100000) return 70u - unsigned((mc - 100000) * 25 / 4000);
+    return 100u - unsigned((mc - 95000) * 30 / 5000);
+}
 struct Domain {
     unsigned first,count,cap_khz;
     IOMemoryMap *map=nullptr;
@@ -132,6 +215,7 @@ static void worker(void *,wait_result_t)
     }
     if(!live){IOLog("Pong CPU: EPSS skipped: no valid native LUT\n");stop();}
     prepareL3();
+    prepareTsens();
     if(!l3_regs)IOLog("Pong CPU: SKIP L3 request: native mapping, enable bit or LUT unavailable\n");
     if(mode==2) {
         setL3(l3_level);
@@ -174,7 +258,10 @@ static void worker(void *,wait_result_t)
     uint32_t touches=pong_touch_activity_count?pong_touch_activity_count():0;
     uint32_t submits=pong_gpu_submission_count?pong_gpu_submission_count():0,recent=0;
     unsigned logs=0;
-    bool wasSleeping=false,wasActive=true;
+    bool wasSleeping=false,wasActive=true,thermWarn=false,thermLoggedInit=false;
+    int32_t socMc=INT32_MIN;
+    uint64_t nextTherm=0,thermStep=0;
+    nanoseconds_to_absolutetime(250000000ull,&thermStep);
     IOLog("Pong CPU: mode=%u dynamic 4/8ms touch=%ums frame=%ums/%u%% hispeed=%u/1000 d1cap=%u; topology 4+3+1 native LUTs\n",
           mode,boostMs,frameMs,framePct,hispeedPm,d1CapKhz);
     for(auto &d:domains)if(d.live)request(d,benchMode?lowest(d):highest(d));
@@ -192,6 +279,24 @@ static void worker(void *,wait_result_t)
         const uint64_t elapsed=now-stamp;stamp=now;
         if(!elapsed)continue;
         const bool panelOff=(&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off,__ATOMIC_ACQUIRE)!=0);
+        if(!panelOff && now>=nextTherm) {
+            nextTherm=now+thermStep;
+            unsigned hotC=0,hotS=0;
+            socMc=sampleTsensHottestMc(&hotC,&hotS);
+            __atomic_store_n(&gPongSocHottestMc,socMc,__ATOMIC_RELAXED);
+            if(!thermLoggedInit && socMc!=INT32_MIN) {
+                thermLoggedInit=true;
+                const int32_t absMc=socMc<0?-socMc:socMc;
+                IOLog("Pong TSENS: initial hottest=%d.%dC (c=%u s=%u)\n",socMc/1000,(absMc%1000)/100,hotC,hotS);
+            }
+            if(socMc>=95000 && !thermWarn) {
+                thermWarn=true;
+                IOLog("Pong TSENS: thermal throttle ON hottest=%d.%dC (c=%u s=%u)\n",socMc/1000,(socMc%1000)/100,hotC,hotS);
+            } else if(socMc!=INT32_MIN && socMc<88000 && thermWarn) {
+                thermWarn=false;
+                IOLog("Pong TSENS: thermal throttle OFF hottest=%d.%dC (c=%u s=%u)\n",socMc/1000,(socMc%1000)/100,hotC,hotS);
+            }
+        }
         if(!panelOff && pong_touch_activity_count) {
             const uint32_t value=pong_touch_activity_count();
             if(value!=touches && boostSpan)boostEnd=now+boostSpan;
@@ -255,9 +360,14 @@ static void worker(void *,wait_result_t)
             }
             unsigned cap=d.cap_khz;
             if(benchMode && di==1 && d1CapKhz && d1CapKhz<cap)cap=d1CapKhz;
-            if(!benchMode && (d.regs[0x30c/4]&4)) {
+            if(d.regs[0x30c/4]&4) {
                 const unsigned hardware=(d.regs[0x20/4]&255)*19200u;
                 if(hardware && hardware<cap)cap=hardware;
+            }
+            const unsigned tPct=thermalCapPct(di,socMc);
+            if(tPct<100u) {
+                const unsigned tCap=d.cap_khz*tPct/100u;
+                if(tCap<cap)cap=tCap;
             }
             unsigned selected=40,last=40;
             for(unsigned i=0;i<d.levels;++i)if(d.khz[i] && d.khz[i]<=cap) {
@@ -280,8 +390,9 @@ static void worker(void *,wait_result_t)
         wasActive=inBoost || inFrame || maxLoad>=100;
         if(l3_regs && (l3_regs[0]&1)) {
             const unsigned wantL3=(panelOff)?0u:
-                benchMode?((inBoost || inFrame || maxLoad>=100)?l3_level:(maxLoad>=40?l3_mid:0u)):
-                ((inBoost || inFrame || maxLoad>=180)?l3_level:(maxLoad>=60)?l3_mid:0u);
+                (socMc>=100000)?l3_mid:
+                (benchMode?((inBoost || inFrame || maxLoad>=100)?l3_level:(maxLoad>=40?l3_mid:0u)):
+                ((inBoost || inFrame || maxLoad>=180)?l3_level:(maxLoad>=60)?l3_mid:0u));
             setL3(wantL3);
         }
     }
