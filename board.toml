@@ -45,6 +45,7 @@ archives = [
   "build-pong-macos-cellular.py",
   "build-pong-macos-bluetooth.py --boot-firmware",
   "build-pong-macos-video.py",
+  "build-pong-macos-npu.py",
 ]
 
 [kernel.embedded_components]

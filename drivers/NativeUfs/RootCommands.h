@@ -256,7 +256,7 @@ static IOReturn hostScsiDirSlot (const UfsSlot &slot, uint8_t lun, const uint8_t
   if (!cdb || !cdbLength || cdbLength > 16 || dataBytes > kDataMax ||
       (direction != 0 && direction != 1 && direction != 2) ||
       (dataBytes & 3) || (dataBytes ? !direction : direction)) return kIOReturnBadArgument;
-  const bool readableLun = lun == 0 || lun == kPongFactoryNvLun;
+  const bool readableLun = lun == 0 || lun == kPongFactoryNvLun || lun == kPongLun4;
   bool allowed = (cdb[0] == 0x00 && !direction && cdbLength == 6 && readableLun) ||
                  (cdb[0] == 0x1b && !direction && cdbLength == 6 && lun == 0xd0 && cdb[4] == 0x10) ||
                  (cdb[0] == 0x25 && direction == 2 && cdbLength == 10 && dataBytes == 8 && readableLun) ||
@@ -380,7 +380,7 @@ static IOReturn hostQuerySetWbFlagSafe (uint8_t idn)
 static IOReturn hostRead4kSlot (const UfsSlot &slot, uint8_t lun, uint64_t lba, uint32_t blocks)
 {
   if (!gHost.ready || gHost.poisoned) return kIOReturnNotReady;
-  const uint64_t capacity = lun == 0 ? gHost.blocks : lun == kPongFactoryNvLun ? gHost.factoryBlocks : 0;
+  const uint64_t capacity = lun == 0 ? gHost.blocks : lun == kPongFactoryNvLun ? gHost.factoryBlocks : lun == kPongLun4 ? gHost.lun4Blocks : 0;
   if (!blocks || blocks > kDataMax / 4096 || lba > 0xffffffffULL - (blocks - 1) ||
       !capacity || lba + blocks > capacity) return kIOReturnBadArgument;
   uint8_t cdb[10] = { 0x28, 0, uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),

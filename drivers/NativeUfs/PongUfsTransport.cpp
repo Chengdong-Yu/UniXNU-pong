@@ -62,7 +62,7 @@ struct UfsHost {
   uintptr_t hc = 0, smmu = 0, cb = 0;
   IOBufferMemoryDescriptor *dma = nullptr;
   uint8_t *virt = nullptr;
-  uint64_t phys = 0, blocks = 0, factoryBlocks = 0;
+  uint64_t phys = 0, blocks = 0, factoryBlocks = 0, lun4Blocks = 0;
   IOLock *lock = nullptr;
   bool ready = false, poisoned = false;
   bool writable = false;
@@ -77,6 +77,7 @@ enum : uint64_t {
   kRootLogicalBlock = 512,
   // This Pong's original NV partitions are on SCSI LUN5 (REC sdf).
   // They are read-only here; no NV WRITE CDB is permitted.
+  kPongLun4 = 4,
   kPongFactoryNvLun = 5,
   kPongFactoryNvBlocks4k = 8192,
 };
@@ -368,6 +369,7 @@ static void probeUfsCoherence() {
 }
 #include "RootLayout.h"
 #include "FactoryNv.h"
+#include "Lun4Dsp.h"
 
 #if PONG_MACOS_STORAGE
 struct RootAuthentication {

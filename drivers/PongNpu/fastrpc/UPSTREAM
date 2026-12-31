@@ -1,0 +1,29 @@
+PianoFastrpc is UniXNU-piano code under BSD-2-Clause-Patent (LICENSE).
+It uses this repository's PianoSensors reverse FastRPC service as a
+reference. FastrpcSmmu.h is written after package/PianoVideo/VideoSmmu.h
+(BSD-2-Clause-Patent, sha256
+d4526cc7bffc63e2ad72babe1a2cc66b9610ba52176aa46710faa406a0955fa7).
+It builds the FAT reader from PianoPower and
+imports the GLINK bridge from PianoCdsp. See package/PianoSensors/UPSTREAM and
+package/PianoPower/UPSTREAM for their provenance.
+
+linux-sm8750-piano at 51d2821 (piano-v1.6.4) and qualcomm/fastrpc at
+8f59273 supply FastRPC wire, device-tree, SMMU and userspace ABI facts.
+They supply data only. The separate Darwin port records the Qualcomm
+headers it carries in the DirectInfer project (FastRPC UPSTREAM).
+
+The inline payload transfers in PianoFastrpcInline.h, buffer request locking,
+aggregate transfer counters and their transport fixtures are local Piano
+work under the same BSD-2-Clause-Patent licence. They use the existing
+Piano wire format, arena and descriptor lifetime rules.
+
+Idle-wakeup comparison (2026-12-27), no source text copied: sqlsec/Snapdragon-Hackintosh PR #131
+(MIT; Copyright (c) 2026 sqlsec and the Snapdragon Hackintosh contributors). This implementation has no FastRPC 1 ms idle
+poll to back off: replies, channel loss and process teardown complete PfMessage under gBigLock and IOLockWakeup ends the wait.
+Driver waits without a timeout use IOLockSleep; client waits use event-driven 500 ms slices solely to notice owner death,
+with earlier caller deadlines preserved. tests/fastrpc_host.cpp owner_death_wait pins those slice calculations and wakeups.
+
+Read-only ext4 and EROFS dsp_a / dsp_b reader (DspVolume.{h,c}, tests/dsp_volume_host.c): original UniXNU-piano code
+(BSD-2-Clause-Patent, Copyright (c) 2026, Leo Zhang), written from the public ext4 and EROFS on-disk format specifications
+to read cdsp/{fastrpc_shell_unsigned_3,libc++.so.1,libc++abi.so.1} directly from the tablet's stock dsp_a / dsp_b partition
+alongside the shared PianoPower FatVolume reader.

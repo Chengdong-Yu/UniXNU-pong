@@ -26,6 +26,7 @@ extern "C" bool arm_vm_excluded_range(pmap_paddr_t,pmap_paddr_t *,pmap_paddr_t *
 extern "C" bool arm_vm_outside_range(unsigned,pmap_paddr_t *,pmap_paddr_t *);
 #if defined(PONG_MACOS_BLUETOOTH)
 extern "C" void pong_macos_bluetooth_start(void);
+extern "C" void pong_macos_npu_start(void);
 #endif
 extern unsigned long gPhysBase, gPhysSize;
 
@@ -129,6 +130,7 @@ extern "C" void pong_macos_display_start(void)
 {
 #if defined(PONG_MACOS_BLUETOOTH)
     pong_macos_bluetooth_start();
+    pong_macos_npu_start();
 #endif
     if (&native_keystore_probe) native_keystore_probe();
     unsigned enabled = 1;

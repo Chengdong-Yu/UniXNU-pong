@@ -18,7 +18,7 @@ volatile uint8_t *rsc;
 IOMemoryMap *ipccMap;
 volatile uint8_t *ipcc;
 bool ipccAttached;
-struct IpccSubscriber {uint32_t id;void *context;PongIpccNotify notify;} ipccSubscribers[8];
+struct IpccSubscriber {uint32_t id;void *context;PongIpccNotify notify;} ipccSubscribers[16];
 
 uint32_t ipccRead(unsigned offset) {
     uint32_t value=*reinterpret_cast<volatile uint32_t *>(ipcc+offset);
