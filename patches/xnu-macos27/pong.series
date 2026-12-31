@@ -36,9 +36,7 @@ pong/macos-ui-startup-evidence.patch
 pong/macos-reset-evidence.patch
 pong/macos-network-start.patch
 pong/macos-display-method-evidence.patch
-# superseded by UniXNU 6a8a363 (34 pages): pong/macos-bootstrap-10g-window.patch
 pong/macos-serial-reboot.patch
-# removed in fix24: pong/macos-webkit-gpu-evidence.patch
 pong/macos-gpu-bundle-stale-dylib-cleanup.patch
 pong/macos-stage12-diag.patch
 pong/pe-nested-panic-null-info.patch
