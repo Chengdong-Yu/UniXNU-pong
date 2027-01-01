@@ -67,7 +67,7 @@ for source in sources:
         flags.extend(('-DPONG_BATTERY_MACOS=1', '-Oz'))
     if source.name == 'PongSlpi.cpp':
         flags.extend(('-Os', '-Wno-unused-function', '-Wno-unused-variable', '-Wno-deprecated-anon-enum-enum-conversion'))
-    command = helper.compile_command(record, source, destination, ['-I', str(power), '-I', str(shared), '-I', str(out)],
+    command = helper.compile_command(record, source, destination, ['-I', str(power), '-I', str(device/'drivers/NativeUfs'), '-I', str(shared), '-I', str(out)],
                                      flags)
     subprocess.run(command, cwd=record['directory'], check=True)
     target.check_object(destination.read_bytes(), source.name)
@@ -82,8 +82,15 @@ pending = archive.with_suffix('.next.a')
 pending.unlink(missing_ok=True)
 subprocess.run(['xcrun', 'ar', 'rcs', pending, *members], check=True)
 pending.replace(archive)
-for fw_name in ('PongSlpiFirmware.z', 'PongSensorsSeed.z'):
-    fw_src = Path(os.environ.get('PONG_SLPI_DIR', '/home/desktop/pong-linux-build/slpi-fw-pong')) / fw_name
-    if fw_src.is_file():
-        (out / fw_name).write_bytes(fw_src.read_bytes())
+slpi_env = os.environ.get('PONG_SLPI_DIR', '').strip()
+if slpi_env:
+    slpi_dir = Path(slpi_env).expanduser()
+    if not slpi_dir.is_dir():
+        raise SystemExit(f'PONG_SLPI_DIR not found: {slpi_dir}')
+    for fw_name in ('PongSlpiFirmware.z', 'PongSensorsSeed.z'):
+        fw_src = slpi_dir / fw_name
+        if fw_src.is_file():
+            (out / fw_name).write_bytes(fw_src.read_bytes())
+else:
+    print('PONG_SLPI_DIR unset; skipping PongSlpiFirmware.z / PongSensorsSeed.z staging')
 print(f'Built {archive} from {len(members)} arm64e objects')

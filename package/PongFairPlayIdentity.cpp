@@ -96,3 +96,7 @@ extern "C" OSObject *unixnu_dt_property_fallback(const IORegistryEntry *entry, c
     const enum pong_fp_answer kind = pong_fp_answer_for(key, summary.name, sizeof summary.name);
     return kind == PONG_FP_NONE ? nullptr : answer(kind);
 }
+
+// UniXNU-sheng 4cc1f37b SoftwareAesProbe.cpp calls this hook to publish derived
+// root serial-number / mlb-serial-number. Pong leaves auto_serial values intact.
+extern "C" void sheng_fp_publish_platform_properties(void) {}

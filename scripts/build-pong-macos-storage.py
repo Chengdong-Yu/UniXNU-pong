@@ -108,7 +108,7 @@ def main():
     base = build_parent(storage, out)
     macos = out / 'macos-target.h'
     macos.write_text('#include <TargetConditionals.h>\n#undef TARGET_OS_OSX\n#define TARGET_OS_OSX 1\n')
-    verified = core / 'kits/VerifiedRoot'
+    verified = tree / 'kits/VerifiedRoot' if (tree / 'kits/VerifiedRoot').is_dir() else core / 'kits/VerifiedRoot'
     transport = device / 'drivers/NativeUfs'
     resources = device / 'drivers/PongPower/PongPlatformResources.cpp'
     package = device / 'package'
@@ -138,11 +138,11 @@ def main():
         identity = str(uuid.UUID(profile['root'][role + '_volume_uuid'])).upper()
         flags.append(f'-DPONG_UFS_{role.upper()}_UUID="{identity}"')
     includes = ['-I', str(out / 'headers/include'), '-I', str(verified / 'include'),
-                '-I', str(core / 'drivers/VirtioMmioBlock'), '-I', str(tree / '.cache/xnu-work/osfmk'),
+                '-I', str(tree / 'drivers/VirtioMmioBlock' if (tree / 'drivers/VirtioMmioBlock').is_dir() else core / 'drivers/VirtioMmioBlock'), '-I', str(tree / '.cache/xnu-work/osfmk'),
                 '-I', str(package), '-I', str(ramblock)]
     late = {'IOBlockStorageDevice.cpp', 'NativeUfs.cpp', 'PongUfsTransport.cpp', 'NativeRamBlock.cpp', 'PongWatchdog.cpp'}
     if args.isc_seed:
-        firmware_tools = module(core / 'drivers/DarwinBoot/Test/packed_ramdisk.py')
+        firmware_tools = module(tree / 'drivers/DarwinBoot/Test/packed_ramdisk.py' if (tree / 'drivers/DarwinBoot/Test/packed_ramdisk.py').is_file() else core / 'drivers/DarwinBoot/Test/packed_ramdisk.py')
         seed = args.isc_seed.read_bytes()
         logical, _ = firmware_tools.regions(seed)
         if logical != (2 << 30) + (2 << 20) or len(seed) > 8 << 20:
