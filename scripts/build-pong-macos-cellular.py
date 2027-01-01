@@ -62,20 +62,24 @@ def validate_vtables(raw: bytes, abi: dict, legacy: dict, read_vtable):
 
 
 def resolve_cellular_dir(tree: Path, device: Path) -> Path:
-    """Prefer flat CoW mount under tree/drivers/EthernetCellular, else device/cellular."""
-    candidates = (tree / 'drivers/EthernetCellular', device / 'cellular')
+    """Prefer flat CoW mount under tree/drivers/ethernet-celluar-common (or legacy EthernetCellular), else device/cellular."""
+    candidates = (
+        tree / 'drivers/ethernet-celluar-common',
+        tree / 'drivers/EthernetCellular',
+        device / 'cellular',
+    )
     for candidate in candidates:
         if (candidate / 'kernel/CellularMacEthernet.cpp').is_file():
             return candidate
     raise SystemExit(
-        'Missing EthernetCellular sources; checked '
+        'Missing ethernet-celluar-common sources; checked '
         + ', '.join(str(c) for c in candidates)
     )
 
 
 def main():
     if os.environ.get('XNU_PONG_CELLULAR', '1') == '0':
-        print('EthernetCellular disabled (XNU_PONG_CELLULAR=0)')
+        print('ethernet-celluar-common disabled (XNU_PONG_CELLULAR=0)')
         return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--tree', type=Path, default=Path(__file__).resolve().parents[1])
