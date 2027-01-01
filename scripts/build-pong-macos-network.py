@@ -148,7 +148,8 @@ def main():
     sdk_headers = macsdk / 'System/Library/Frameworks/Kernel.framework/Headers'
     clang = record['arguments'][0]
     flags = ['-I', str(out / 'include'), '-I', str(out), '-I', str(shared / 'include'),
-             '-I', str(sheng / 'package'), '-I', str(tree / '.cache/xnu-work/osfmk')]
+             '-I', str(sheng / 'package'), '-I', str(device / 'drivers/PongPower'),
+             '-I', str(device / 'drivers/NativeUfs'), '-I', str(tree / '.cache/xnu-work/osfmk')]
     defines = ['-DPONG_WIFI_MACOS=1', '-DPONG_WIFI_EXTERNAL_FIRMWARE=0',
                f'-DPONG_ETHERNET_CONTROLLER_SIZE={abi["instance_size"]}',
                f'-DPONG_ETHERNET_INTERFACE_SIZE={abi["interface_instance_size"]}',

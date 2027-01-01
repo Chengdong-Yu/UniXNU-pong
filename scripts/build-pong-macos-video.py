@@ -4,6 +4,7 @@ import argparse
 import importlib.util
 import json
 import os
+import shutil
 import struct
 import subprocess
 import tomllib
@@ -36,9 +37,26 @@ def main():
     cpp_recipe = json.loads((objects / 'iokit/DEVELOPMENT/IOPlatformExpert.cpo.json').read_text().strip().rstrip(','))
 
     video = device / 'drivers/PongVideo'
-    iris = device / 'drivers/QcomIris'
-    iris_deps = iris / 'deps/linux/drivers/media/platform/qcom/iris'
-    if not (iris_deps / 'iris_vpu_buffer.c').is_file():
+    iris = tree / 'drivers/QcomIris' if (tree / 'drivers/QcomIris/include/QcomIrisCore.h').is_file() and 'qcom_iris_core_set_vpu_gen' in (tree / 'drivers/QcomIris/include/QcomIrisCore.h').read_text() else device / 'drivers/QcomIris'
+    iris_deps_root = iris / 'deps/linux'
+    iris_deps = iris_deps_root / 'drivers/media/platform/qcom/iris'
+    iris_cache_env = os.environ.get('PONG_IRIS_DEPS', '').strip()
+    if iris_cache_env:
+        iris_cache = Path(iris_cache_env).expanduser()
+        if (iris_cache / 'linux').is_dir() and not (iris_cache / 'drivers').is_dir():
+            iris_cache = iris_cache / 'linux'
+        if not iris_cache.is_dir():
+            raise SystemExit(f'PONG_IRIS_DEPS not found: {iris_cache}')
+        lock = json.loads((iris / 'tools/source-lock.json').read_text())['linux']
+        for rel in lock['files']:
+            src_file = iris_cache / rel
+            dst_file = iris_deps_root / rel
+            if src_file.is_file():
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                if not dst_file.exists() or dst_file.read_bytes() != src_file.read_bytes():
+                    shutil.copy2(src_file, dst_file)
+        subprocess.run(['python3', str(iris / 'tools/fetch-sources.py'), '--offline'], check=True)
+    elif not (iris_deps / 'iris_vpu_buffer.c').is_file():
         subprocess.run(['python3', str(iris / 'tools/fetch-sources.py')], check=True)
     power = device / 'drivers/PongPower'
     smmu = device / 'drivers/PongAdreno/ArmSmmu4K'

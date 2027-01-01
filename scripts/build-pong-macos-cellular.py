@@ -61,7 +61,22 @@ def validate_vtables(raw: bytes, abi: dict, legacy: dict, read_vtable):
     return {name: bindings[name] for name in sorted(used)}
 
 
+def resolve_cellular_dir(tree: Path, device: Path) -> Path:
+    """Prefer flat CoW mount under tree/drivers/EthernetCellular, else device/cellular."""
+    candidates = (tree / 'drivers/EthernetCellular', device / 'cellular')
+    for candidate in candidates:
+        if (candidate / 'kernel/CellularMacEthernet.cpp').is_file():
+            return candidate
+    raise SystemExit(
+        'Missing EthernetCellular sources; checked '
+        + ', '.join(str(c) for c in candidates)
+    )
+
+
 def main():
+    if os.environ.get('XNU_PONG_CELLULAR', '1') == '0':
+        print('EthernetCellular disabled (XNU_PONG_CELLULAR=0)')
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--tree', type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument('--device', type=Path, default=os.environ.get('UNIXNU_DEVICE'))
@@ -79,10 +94,9 @@ def main():
         parser.error('--profile (or UNIXNU_OS_PROFILE) and --device (or UNIXNU_DEVICE) are required')
 
     tree, device = args.tree.resolve(), args.device.resolve()
-    cellular_kernel = device / 'cellular/kernel'
-    cellular_daemon = device / 'cellular/daemon'
-    if not (cellular_kernel / 'CellularMacEthernet.cpp').is_file():
-        raise SystemExit('Missing cellular submodule; run: git submodule update --init --recursive cellular')
+    cellular_dir = resolve_cellular_dir(tree, device)
+    cellular_kernel = cellular_dir / 'kernel'
+    cellular_daemon = cellular_dir / 'daemon'
     tools = device / 'scripts'
     sys.path.insert(0, str(tools))
     from pong_native_inputs import input_path
@@ -141,9 +155,10 @@ def main():
 
     common_inc = [
         '-I', str(out / 'include'),
-        '-I', str(device / 'cellular/kernel'),
+        '-I', str(cellular_kernel),
         '-I', str(device / 'drivers/PongBaseband'),
         '-I', str(device / 'drivers/PongPower'),
+        '-I', str(device / 'drivers/NativeUfs'),
         '-I', str(sheng / 'package'),
         '-I', str(bb_shared),
         '-I', str(tree / '.cache/xnu-work/osfmk'),
@@ -161,9 +176,9 @@ def main():
     ]
 
     sources = [
-        device / 'cellular/kernel/CellularEthShim.c',
-        device / 'cellular/kernel/CellularQmi.c',
-        device / 'cellular/kernel/CellularMacEthernet.cpp',
+        cellular_kernel / 'CellularEthShim.c',
+        cellular_kernel / 'CellularQmi.c',
+        cellular_kernel / 'CellularMacEthernet.cpp',
         sheng / 'package/QcomQrtr.c',
         device / 'drivers/PongBaseband/PongModemQrtr.cpp',
         device / 'drivers/PongBaseband/PongModemControl.cpp',
@@ -263,9 +278,9 @@ def main():
             '-isysroot', str(user_sdk),
             '-O2', '-Wall', '-Wextra', '-fobjc-arc',
             *ld_flags,
-            '-I', str(device / 'cellular/kernel'),
-            str(device / 'cellular/daemon/cellulard.mm'),
-            str(device / 'cellular/kernel/CellularQmi.c'),
+            '-I', str(cellular_kernel),
+            str(cellular_daemon / 'cellulard.mm'),
+            str(cellular_kernel / 'CellularQmi.c'),
             '-framework', 'Foundation',
             '-framework', 'IOKit',
             '-framework', 'SystemConfiguration',

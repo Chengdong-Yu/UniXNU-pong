@@ -70,7 +70,7 @@ def main():
         'NativeAdrenoTimer','NativeAdrenoIrq','NativeAdrenoPwrup','NativeAdrenoGpuContext','NativeAdrenoCpu',
         'NativeAdrenoMemory','NativeAdrenoSmmuMemory','NativeAdrenoSmmuContext','NativeAdrenoVm','NativeAdrenoSubmit',
         'NativeAdrenoPool','NativeAdrenoPreempt','NativeAdrenoUserClient','NativeAdrenoAccelerator')]
-    includes = [word for path in (out, source, source/'submit', source/'ArmSmmu4K', tree/'.cache/xnu-work/osfmk')
+    includes = [word for path in (out, source, source/'submit', source/'ArmSmmu4K', board/'drivers/PongPower', tree/'.cache/xnu-work/osfmk')
                 for word in ('-I', str(path))]
     members = []
     for path in paths:
